@@ -7,6 +7,7 @@ import { AuthPage } from './components/AuthPage';
 import { DakBoxLogo } from './components/DakBoxLogo';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { MailboxHome } from './components/MailboxHome';
+import { ThemeProvider } from './contexts/ThemeContext';
 import { UserDirectoryEntry } from './utils/dakboxAuth';
 import {
   handleFirestoreError,
@@ -77,10 +78,10 @@ function DakBoxShell() {
 
   if (!authReady) {
     return (
-      <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center gap-4 p-6">
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex flex-col items-center justify-center gap-4 p-6 transition-colors">
         <DakBoxLogo size="lg" />
-        <div className="flex items-center gap-2 text-sm text-slate-600">
-          <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
+        <div className="flex items-center gap-2 text-sm text-slate-600 dark:text-slate-300">
+          <Loader2 className="h-4 w-4 animate-spin text-blue-600 dark:text-blue-400" />
           <span>Initializing DakBox...</span>
         </div>
       </div>
@@ -121,8 +122,10 @@ function DakBoxShell() {
 
 export default function App() {
   return (
-    <ErrorBoundary>
-      <DakBoxShell />
-    </ErrorBoundary>
+    <ThemeProvider>
+      <ErrorBoundary>
+        <DakBoxShell />
+      </ErrorBoundary>
+    </ThemeProvider>
   );
 }

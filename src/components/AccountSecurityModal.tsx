@@ -242,7 +242,7 @@ export function AccountSecurityModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/45 p-0 sm:p-6 backdrop-blur-[2px] animate-dakbox-fade"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/45 dark:bg-slate-950/75 p-0 sm:p-6 backdrop-blur-[2px] animate-dakbox-fade"
       role="dialog"
       aria-modal="true"
       aria-labelledby="account-security-modal-title"
@@ -255,20 +255,20 @@ export function AccountSecurityModal({
         aria-hidden="true"
       />
 
-      <div className="relative z-10 flex w-full max-w-lg flex-col rounded-t-2xl sm:rounded-2xl border border-slate-200 bg-white shadow-xl max-h-[92dvh] overflow-hidden animate-dakbox-modal">
-        <div className="flex items-center justify-between gap-3 border-b border-slate-200 px-4 sm:px-6 py-4">
+      <div className="relative z-10 flex w-full max-w-lg flex-col rounded-t-2xl sm:rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl max-h-[92dvh] overflow-hidden animate-dakbox-modal">
+        <div className="flex items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6 py-4">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-blue-700 border border-blue-200/80">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-400 border border-blue-200/80 dark:border-blue-800/70">
               <ShieldCheck className="h-4 w-4" />
             </div>
             <div className="min-w-0">
               <h2
                 id="account-security-modal-title"
-                className="font-display text-base font-semibold text-slate-900 truncate"
+                className="font-display text-base font-semibold text-slate-900 dark:text-slate-100 truncate"
               >
                 Account &amp; Security
               </h2>
-              <p className="mt-0.5 text-xs text-slate-500 truncate">
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 truncate">
                 {effectiveDisplayName} · {emailAddress}
               </p>
             </div>
@@ -279,7 +279,7 @@ export function AccountSecurityModal({
             disabled={isBusy}
             onClick={onClose}
             aria-label="Close account security modal"
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 transition-colors hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100 disabled:opacity-50"
           >
             <X className="h-4 w-4" />
           </button>
@@ -287,8 +287,8 @@ export function AccountSecurityModal({
 
         <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-6">
           {userProfileLoading ? (
-            <div className="flex items-center gap-2.5 py-6 text-sm text-slate-600">
-              <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
+            <div className="flex items-center gap-2.5 py-6 text-sm text-slate-600 dark:text-slate-300">
+              <Loader2 className="h-4 w-4 animate-spin text-blue-600 dark:text-blue-400" />
               <span>Loading security settings...</span>
             </div>
           ) : (
@@ -297,10 +297,10 @@ export function AccountSecurityModal({
               <section className="space-y-3">
                 <div className="flex items-start justify-between gap-3">
                   <div>
-                    <h3 className="font-display text-sm font-semibold text-slate-900">
+                    <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
                       Recovery Gmail
                     </h3>
-                    <p className="mt-0.5 text-xs leading-relaxed text-slate-500">
+                    <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
                       Used only for account recovery. Changing it requires 6-digit OTP verification.
                     </p>
                   </div>
@@ -309,9 +309,9 @@ export function AccountSecurityModal({
                 {gmailError && (
                   <div
                     role="alert"
-                    className="flex items-start gap-2.5 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800"
+                    className="flex items-start gap-2.5 rounded-xl border border-red-200 dark:border-red-800/80 bg-red-50 dark:bg-red-950/50 px-3.5 py-2.5 text-xs text-red-800 dark:text-red-200"
                   >
-                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
                     <span>{gmailError}</span>
                   </div>
                 )}
@@ -319,9 +319,9 @@ export function AccountSecurityModal({
                 {gmailSavedSuccess && !gmailError && (
                   <div
                     role="status"
-                    className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-medium text-emerald-800"
+                    className="flex items-center gap-2 rounded-xl border border-emerald-200 dark:border-emerald-800/80 bg-emerald-50 dark:bg-emerald-950/50 px-3.5 py-2.5 text-xs font-medium text-emerald-800 dark:text-emerald-200"
                   >
-                    <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
                     <span>Verified Recovery Gmail saved to your private profile.</span>
                   </div>
                 )}
@@ -350,24 +350,24 @@ export function AccountSecurityModal({
                 />
               </section>
 
-              <div className="border-t border-slate-200/80" />
+              <div className="border-t border-slate-200/80 dark:border-slate-800" />
 
               {/* Backup Recovery Key Section */}
               <section className="space-y-3.5">
                 <div className="flex items-start justify-between gap-3">
                   <div>
-                    <h3 className="font-display text-sm font-semibold text-slate-900">
+                    <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
                       Backup Recovery Key
                     </h3>
-                    <p className="mt-0.5 text-xs leading-relaxed text-slate-500">
+                    <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
                       DakBox stores only a SHA-256 hash of your 16-character key. Generate a new key anytime to replace your old one.
                     </p>
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-xs">
-                  <span className="flex items-center gap-2 text-slate-700 font-medium">
-                    <KeyRound className="h-3.5 w-3.5 text-slate-500 shrink-0" />
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 px-3.5 py-2.5 text-xs">
+                  <span className="flex items-center gap-2 text-slate-700 dark:text-slate-200 font-medium">
+                    <KeyRound className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
                     <span>
                       {hasExistingRecoveryKey
                         ? 'Recovery Key hash active (SHA-256)'
@@ -375,7 +375,7 @@ export function AccountSecurityModal({
                     </span>
                   </span>
                   {hasExistingRecoveryKey && (
-                    <span className="font-mono text-[11px] text-emerald-700 font-semibold">
+                    <span className="font-mono text-[11px] text-emerald-700 dark:text-emerald-400 font-semibold">
                       Protected
                     </span>
                   )}
@@ -384,26 +384,26 @@ export function AccountSecurityModal({
                 {keyError && (
                   <div
                     role="alert"
-                    className="flex items-start gap-2.5 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800"
+                    className="flex items-start gap-2.5 rounded-xl border border-red-200 dark:border-red-800/80 bg-red-50 dark:bg-red-950/50 px-3.5 py-2.5 text-xs text-red-800 dark:text-red-200"
                   >
-                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
                     <span>{keyError}</span>
                   </div>
                 )}
 
                 {newPlainRecoveryKey && (
-                  <div className="space-y-3 rounded-xl border border-blue-200 bg-blue-50/50 p-4">
+                  <div className="space-y-3 rounded-xl border border-blue-200 dark:border-blue-800/80 bg-blue-50/50 dark:bg-blue-950/40 p-4">
                     <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="font-semibold text-slate-900">
+                      <span className="font-semibold text-slate-900 dark:text-slate-100">
                         Your New Backup Recovery Key
                       </span>
-                      <span className="text-slate-500">
+                      <span className="text-slate-500 dark:text-slate-400">
                         Shown once — save it now
                       </span>
                     </div>
 
-                    <div className="rounded-xl border border-slate-300 bg-white px-4 py-3 text-center">
-                      <code className="font-mono text-base sm:text-lg font-bold tracking-wider text-slate-900 select-all">
+                    <div className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-4 py-3 text-center">
+                      <code className="font-mono text-base sm:text-lg font-bold tracking-wider text-slate-900 dark:text-slate-100 select-all">
                         {newPlainRecoveryKey}
                       </code>
                     </div>
@@ -412,12 +412,12 @@ export function AccountSecurityModal({
                       <button
                         type="button"
                         onClick={() => void handleCopyKey()}
-                        className="flex-1 min-h-[38px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap"
+                        className="flex-1 min-h-[38px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-50 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white whitespace-nowrap"
                       >
                         {copiedKey ? (
                           <>
-                            <Check className="h-3.5 w-3.5 text-emerald-600" />
-                            <span className="text-emerald-700">Copied Key</span>
+                            <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                            <span className="text-emerald-700 dark:text-emerald-300">Copied Key</span>
                           </>
                         ) : (
                           <>
@@ -430,12 +430,12 @@ export function AccountSecurityModal({
                       <button
                         type="button"
                         onClick={handleDownloadKey}
-                        className="flex-1 min-h-[38px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap"
+                        className="flex-1 min-h-[38px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-50 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white whitespace-nowrap"
                       >
                         {downloadedBackup ? (
                           <>
-                            <Check className="h-3.5 w-3.5 text-emerald-600" />
-                            <span className="text-emerald-700">
+                            <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                            <span className="text-emerald-700 dark:text-emerald-300">
                               Downloaded (.txt)
                             </span>
                           </>
@@ -455,16 +455,16 @@ export function AccountSecurityModal({
                     type="button"
                     disabled={isBusy}
                     onClick={() => void handleGenerateNewRecoveryKey()}
-                    className="min-h-[40px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-800 shadow-2xs transition-colors hover:bg-slate-50 hover:border-slate-300 disabled:cursor-not-allowed disabled:opacity-60 whitespace-nowrap"
+                    className="min-h-[40px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 shadow-2xs transition-colors hover:bg-slate-50 dark:hover:bg-slate-700 hover:border-slate-300 dark:hover:border-slate-600 disabled:cursor-not-allowed disabled:opacity-60 whitespace-nowrap"
                   >
                     {generatingKey ? (
                       <>
-                        <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600" />
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600 dark:text-blue-400" />
                         <span>Generating key...</span>
                       </>
                     ) : (
                       <>
-                        <RefreshCw className="h-3.5 w-3.5 text-blue-600" />
+                        <RefreshCw className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
                         <span>Generate New Recovery Key</span>
                       </>
                     )}

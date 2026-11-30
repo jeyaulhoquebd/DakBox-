@@ -25,9 +25,11 @@ import {
   Loader2,
   Lock,
   MailCheck,
+  Moon,
   RefreshCw,
   ShieldCheck,
   Smile,
+  Sun,
   Timer,
   Undo2,
   User,
@@ -70,6 +72,7 @@ import { DakBoxLogo } from './DakBoxLogo';
 import { PasswordRecoveryView } from './PasswordRecoveryView';
 import { PasswordRequirementsChecklist } from './PasswordRequirementsChecklist';
 import { RecoveryGmailOtpVerifier } from './RecoveryGmailOtpVerifier';
+import { useDakBoxTheme } from '../contexts/ThemeContext';
 
 type AuthMode = 'login' | 'register';
 type RegisterStep = 1 | 2 | 3 | 4;
@@ -111,42 +114,48 @@ const FEATURE_HIGHLIGHTS = [
     description:
       'Express nuance instantly inside conversations with built-in emoji support and clutter-free text threads.',
     icon: Smile,
-    iconBg: 'bg-amber-50 text-amber-600 border-amber-200/80',
+    iconBg:
+      'bg-amber-50 text-amber-600 border-amber-200/80 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800/70',
   },
   {
     title: 'Unsend & Edit Anytime',
     description:
       'Fix typos or retract messages cleanly from both your Sent folder and the recipient inbox.',
     icon: Undo2,
-    iconBg: 'bg-blue-50 text-blue-600 border-blue-200/80',
+    iconBg:
+      'bg-blue-50 text-blue-600 border-blue-200/80 dark:bg-blue-950/60 dark:text-blue-300 dark:border-blue-800/70',
   },
   {
     title: 'Self-Destructing Mail',
     description:
       'Arm disappearing timers so sensitive messages vanish automatically once read by the recipient.',
     icon: Timer,
-    iconBg: 'bg-rose-50 text-rose-600 border-rose-200/80',
+    iconBg:
+      'bg-rose-50 text-rose-600 border-rose-200/80 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-800/70',
   },
   {
     title: 'Burner Aliases',
     description:
       'Generate disposable anonymous @dakbox.com handles and burn them anytime without exposing your address.',
     icon: User,
-    iconBg: 'bg-violet-50 text-violet-600 border-violet-200/80',
+    iconBg:
+      'bg-violet-50 text-violet-600 border-violet-200/80 dark:bg-violet-950/60 dark:text-violet-300 dark:border-violet-800/70',
   },
   {
     title: 'Secret Vault',
     description:
       'Protect sensitive threads behind a hashed 4-digit PIN with auto-lock when switching folders.',
     icon: Lock,
-    iconBg: 'bg-emerald-50 text-emerald-600 border-emerald-200/80',
+    iconBg:
+      'bg-emerald-50 text-emerald-600 border-emerald-200/80 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800/70',
   },
   {
     title: 'Recovery Key & Gmail OTP',
     description:
       'Back up your account with a 16-character SHA-256 Recovery Key and verified Recovery Gmail.',
     icon: KeyRound,
-    iconBg: 'bg-cyan-50 text-cyan-700 border-cyan-200/80',
+    iconBg:
+      'bg-cyan-50 text-cyan-700 border-cyan-200/80 dark:bg-cyan-950/60 dark:text-cyan-300 dark:border-cyan-800/70',
   },
 ] as const;
 
@@ -155,6 +164,7 @@ export function AuthPage({
   onRegistrationCancel,
   onRegistered,
 }: AuthPageProps) {
+  const { isDark, toggleTheme } = useDakBoxTheme();
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [mode, setMode] = useState<AuthMode>('register');
 
@@ -770,15 +780,15 @@ export function AuthPage({
   const currentYear = new Date().getFullYear();
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col relative overflow-x-hidden">
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col relative overflow-x-hidden transition-colors duration-200">
       {/* Subtle Atmospheric Gradient Backdrop */}
       <div
         aria-hidden="true"
-        className="pointer-events-none fixed inset-0 -z-10 bg-[radial-gradient(ellipse_80%_55%_at_15%_0%,rgba(37,99,235,0.10),transparent),radial-gradient(ellipse_70%_50%_at_85%_15%,rgba(14,165,233,0.10),transparent),radial-gradient(ellipse_60%_45%_at_50%_100%,rgba(59,130,246,0.06),transparent)]"
+        className="pointer-events-none fixed inset-0 -z-10 bg-[radial-gradient(ellipse_80%_55%_at_15%_0%,rgba(37,99,235,0.10),transparent),radial-gradient(ellipse_70%_50%_at_85%_15%,rgba(14,165,233,0.10),transparent),radial-gradient(ellipse_60%_45%_at_50%_100%,rgba(59,130,246,0.06),transparent)] dark:bg-[radial-gradient(ellipse_80%_55%_at_15%_0%,rgba(37,99,235,0.18),transparent),radial-gradient(ellipse_70%_50%_at_85%_15%,rgba(14,165,233,0.14),transparent),radial-gradient(ellipse_60%_45%_at_50%_100%,rgba(59,130,246,0.09),transparent)]"
       />
 
       {/* Sticky Glassmorphic Top Navigation (3-zone contract) */}
-      <header className="sticky top-0 z-30 w-full border-b border-slate-200/75 bg-white/75 backdrop-blur-md">
+      <header className="sticky top-0 z-30 w-full border-b border-slate-200/75 dark:border-slate-800/80 bg-white/75 dark:bg-slate-950/80 backdrop-blur-md">
         <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 sm:gap-8 px-4 sm:px-6 py-3.5">
           {/* Zone 1: Brand wordmark */}
           <a
@@ -786,7 +796,7 @@ export function AuthPage({
             className="flex items-center gap-2.5 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 rounded-lg"
           >
             <DakBoxLogo size="sm" />
-            <span className="font-display text-xl font-bold tracking-tight text-slate-900">
+            <span className="font-display text-xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
               DakBox
             </span>
           </a>
@@ -794,41 +804,54 @@ export function AuthPage({
           {/* Zone 2: Clean text nav links */}
           <nav
             aria-label="Primary navigation"
-            className="hidden md:flex items-center gap-7 text-sm font-medium text-slate-600"
+            className="hidden md:flex items-center gap-7 text-sm font-medium text-slate-600 dark:text-slate-300"
           >
             <a
               href="#features"
-              className="hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+              className="hover:text-slate-900 dark:hover:text-white hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
             >
               Features
             </a>
             <a
               href="#privacy"
-              className="hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+              className="hover:text-slate-900 dark:hover:text-white hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
             >
               Privacy
             </a>
             <a
               href="#workspace"
-              className="hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+              className="hover:text-slate-900 dark:hover:text-white hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
             >
               Directory
             </a>
           </nav>
 
-          {/* Zone 3: Sign In + Create Account CTA */}
-          <div className="flex items-center gap-2.5 shrink-0">
+          {/* Zone 3: Theme Toggle + Sign In + Create Account CTA */}
+          <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={toggleTheme}
+              aria-label={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
+              title={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
+              className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200/90 dark:border-slate-700 bg-white/90 dark:bg-slate-900 text-slate-600 dark:text-amber-300 transition-colors hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-amber-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 shrink-0"
+            >
+              {isDark ? (
+                <Sun className="h-4 w-4" />
+              ) : (
+                <Moon className="h-4 w-4" />
+              )}
+            </button>
             <button
               type="button"
               onClick={() => openAuthModal('login')}
-              className="min-h-[40px] rounded-xl border border-slate-200/90 bg-white/90 px-4 py-2 text-sm font-medium text-slate-700 transition-all hover:bg-slate-50 hover:text-slate-900 hover:border-slate-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap shrink-0"
+              className="min-h-[40px] rounded-xl border border-slate-200/90 dark:border-slate-700 bg-white/90 dark:bg-slate-900 px-3.5 sm:px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 transition-all hover:bg-slate-50 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white hover:border-slate-300 dark:hover:border-slate-600 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap shrink-0"
             >
               Sign In
             </button>
             <button
               type="button"
               onClick={() => openAuthModal('register')}
-              className="min-h-[40px] rounded-xl bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-sm shadow-blue-600/20 transition-all hover:bg-blue-700 hover:shadow-md hover:shadow-blue-600/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap shrink-0"
+              className="min-h-[40px] rounded-xl bg-blue-600 px-3.5 sm:px-4 py-2 text-sm font-semibold text-white shadow-sm shadow-blue-600/20 transition-all hover:bg-blue-700 hover:shadow-md hover:shadow-blue-600/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap shrink-0"
             >
               Create Account
             </button>
@@ -842,20 +865,20 @@ export function AuthPage({
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-stretch">
             <div className="lg:col-span-6 flex flex-col justify-center space-y-7">
               <div className="space-y-5">
-                <div className="flex flex-wrap items-center gap-2.5 text-xs font-medium text-blue-700">
+                <div className="flex flex-wrap items-center gap-2.5 text-xs font-medium text-blue-700 dark:text-blue-400">
                   <ShieldCheck className="h-4 w-4 shrink-0" />
                   <span>@dakbox.com internal webmail</span>
-                  <span aria-hidden="true" className="text-slate-300">
+                  <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
                     ·
                   </span>
-                  <span className="text-slate-600">Owner-isolated privacy</span>
+                  <span className="text-slate-600 dark:text-slate-400">Owner-isolated privacy</span>
                 </div>
 
-                <h1 className="font-display text-[clamp(2.25rem,4.1vw,3.5rem)] font-bold tracking-tight text-slate-900 leading-[1.1] [text-wrap:balance]">
+                <h1 className="font-display text-[clamp(2.25rem,4.1vw,3.5rem)] font-bold tracking-tight text-slate-900 dark:text-slate-100 leading-[1.1] [text-wrap:balance]">
                   Private, Fast &amp; Smart Messaging — Built Beyond Gmail
                 </h1>
 
-                <p className="max-w-xl text-base sm:text-lg leading-relaxed text-slate-600">
+                <p className="max-w-xl text-base sm:text-lg leading-relaxed text-slate-600 dark:text-slate-400">
                   Claim a verified @dakbox.com address in seconds. Exchange crisp
                   text and expressive emoji messages in a closed-loop workspace built
                   for speed, clarity, and zero tracking.
@@ -875,19 +898,19 @@ export function AuthPage({
                 <button
                   type="button"
                   onClick={() => openAuthModal('login')}
-                  className="min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white/85 backdrop-blur-sm px-6 py-3 text-sm font-semibold text-slate-800 shadow-xs transition-all hover:bg-white hover:border-slate-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+                  className="min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white/85 dark:bg-slate-900/90 backdrop-blur-sm px-6 py-3 text-sm font-semibold text-slate-800 dark:text-slate-200 shadow-xs transition-all hover:bg-white dark:hover:bg-slate-800 hover:border-slate-300 dark:hover:border-slate-600 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
                 >
                   <span>Sign In</span>
                 </button>
               </div>
 
-              <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-1 text-xs text-slate-500">
+              <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-1 text-xs text-slate-500 dark:text-slate-400">
                 <span>13+ age-verified accounts</span>
-                <span aria-hidden="true" className="text-slate-300">
+                <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
                   ·
                 </span>
                 <span>Smart @dakbox.com handle suggestions</span>
-                <span aria-hidden="true" className="text-slate-300">
+                <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
                   ·
                 </span>
                 <span>No ads or external spam</span>
@@ -896,101 +919,101 @@ export function AuthPage({
 
             {/* Right Hero Glassmorphic Inbox Preview */}
             <div className="lg:col-span-6 flex items-stretch">
-              <div className="w-full rounded-3xl border border-white/80 bg-white/75 backdrop-blur-xl p-6 sm:p-7 shadow-xl shadow-slate-900/5 ring-1 ring-slate-200/80 flex flex-col justify-between gap-6">
-                <div className="flex items-center justify-between gap-4 border-b border-slate-200/70 pb-4">
+              <div className="w-full rounded-3xl border border-white/80 dark:border-slate-800 bg-white/75 dark:bg-slate-900/85 backdrop-blur-xl p-6 sm:p-7 shadow-xl shadow-slate-900/5 dark:shadow-black/40 ring-1 ring-slate-200/80 dark:ring-slate-800 flex flex-col justify-between gap-6">
+                <div className="flex items-center justify-between gap-4 border-b border-slate-200/70 dark:border-slate-800 pb-4">
                   <div className="flex items-center gap-3 min-w-0">
                     <DakBoxLogo size="md" />
                     <div className="min-w-0">
-                      <p className="font-display text-sm font-semibold text-slate-900 truncate">
+                      <p className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
                         DakBox Workspace Inbox
                       </p>
-                      <p className="font-mono text-xs text-slate-500 truncate">
+                      <p className="font-mono text-xs text-slate-500 dark:text-slate-400 truncate">
                         rahim@dakbox.com
                       </p>
                     </div>
                   </div>
-                  <span className="font-mono text-xs tabular-nums text-slate-500 whitespace-nowrap shrink-0">
+                  <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">
                     3 unread
                   </span>
                 </div>
 
                 <div className="space-y-3">
                   {/* Preview Thread Row 1 */}
-                  <div className="flex items-center gap-3.5 rounded-2xl border border-blue-100 bg-blue-50/55 p-3.5 transition-colors">
+                  <div className="flex items-center gap-3.5 rounded-2xl border border-blue-100 dark:border-blue-900/70 bg-blue-50/55 dark:bg-blue-950/40 p-3.5 transition-colors">
                     <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-blue-600 to-indigo-600 font-display text-xs font-bold text-white shadow-xs">
                       AF
                     </div>
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-2">
-                        <p className="font-display text-sm font-semibold text-slate-900 truncate">
+                        <p className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
                           Anika Farhana
                         </p>
-                        <span className="font-mono text-[11px] tabular-nums text-blue-700 font-medium shrink-0">
+                        <span className="font-mono text-[11px] tabular-nums text-blue-700 dark:text-blue-400 font-medium shrink-0">
                           09:42 AM
                         </span>
                       </div>
-                      <p className="text-xs font-medium text-slate-800 truncate">
+                      <p className="text-xs font-medium text-slate-800 dark:text-slate-200 truncate">
                         Q4 Release Check-In 🚀
                       </p>
-                      <p className="text-xs text-slate-500 truncate">
+                      <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
                         Build verification passed on staging—ready to ship when you are!
                       </p>
                     </div>
                   </div>
 
                   {/* Preview Thread Row 2 */}
-                  <div className="flex items-center gap-3.5 rounded-2xl border border-slate-200/80 bg-white/85 p-3.5">
+                  <div className="flex items-center gap-3.5 rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white/85 dark:bg-slate-900/90 p-3.5">
                     <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-emerald-500 to-teal-600 font-display text-xs font-bold text-white shadow-xs">
                       TK
                     </div>
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-2">
-                        <p className="font-display text-sm font-semibold text-slate-900 truncate">
+                        <p className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
                           Tariq Karim
                         </p>
-                        <span className="font-mono text-[11px] tabular-nums text-slate-400 shrink-0">
+                        <span className="font-mono text-[11px] tabular-nums text-slate-400 dark:text-slate-500 shrink-0">
                           Yesterday
                         </span>
                       </div>
-                      <p className="text-xs font-medium text-slate-800 truncate">
+                      <p className="text-xs font-medium text-slate-800 dark:text-slate-200 truncate">
                         Design review notes ✨
                       </p>
-                      <p className="text-xs text-slate-500 truncate">
+                      <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
                         Loved the cleaner typography and circular avatars in the new inbox.
                       </p>
                     </div>
                   </div>
 
                   {/* Preview Thread Row 3 */}
-                  <div className="flex items-center gap-3.5 rounded-2xl border border-slate-200/80 bg-white/85 p-3.5">
+                  <div className="flex items-center gap-3.5 rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white/85 dark:bg-slate-900/90 p-3.5">
                     <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-amber-500 to-orange-600 font-display text-xs font-bold text-white shadow-xs">
                       NS
                     </div>
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-2">
-                        <p className="font-display text-sm font-medium text-slate-800 truncate">
+                        <p className="font-display text-sm font-medium text-slate-800 dark:text-slate-200 truncate">
                           Nadia Sultana
                         </p>
-                        <span className="font-mono text-[11px] tabular-nums text-slate-400 shrink-0">
+                        <span className="font-mono text-[11px] tabular-nums text-slate-400 dark:text-slate-500 shrink-0">
                           Nov 28
                         </span>
                       </div>
-                      <p className="text-xs font-normal text-slate-700 truncate">
+                      <p className="text-xs font-normal text-slate-700 dark:text-slate-300 truncate">
                         Welcome to DakBox Directory 📬
                       </p>
-                      <p className="text-xs text-slate-500 truncate">
+                      <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
                         Your handle is verified and ready for instant internal messaging.
                       </p>
                     </div>
                   </div>
                 </div>
 
-                <div className="flex items-center justify-between gap-3 border-t border-slate-200/70 pt-3.5 text-xs text-slate-500">
+                <div className="flex items-center justify-between gap-3 border-t border-slate-200/70 dark:border-slate-800 pt-3.5 text-xs text-slate-500 dark:text-slate-400">
                   <span className="inline-flex items-center gap-1.5">
-                    <MailCheck className="h-3.5 w-3.5 text-blue-600" />
+                    <MailCheck className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
                     2-document ownership isolation
                   </span>
-                  <span className="font-mono text-[11px] text-slate-400">
+                  <span className="font-mono text-[11px] text-slate-400 dark:text-slate-500">
                     @dakbox.com
                   </span>
                 </div>
@@ -1002,13 +1025,13 @@ export function AuthPage({
         {/* Feature Highlights Grid (1 col mobile, 2 tablet, 3 desktop) */}
         <section
           id="features"
-          className="mx-auto max-w-6xl px-4 sm:px-6 py-12 lg:py-20 border-t border-slate-200/70"
+          className="mx-auto max-w-6xl px-4 sm:px-6 py-12 lg:py-20 border-t border-slate-200/70 dark:border-slate-800/80"
         >
           <div className="max-w-2xl space-y-3">
-            <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 [text-wrap:balance]">
+            <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-slate-100 [text-wrap:balance]">
               Built for focused communication, not inbox noise
             </h2>
-            <p className="text-base text-slate-600 leading-relaxed">
+            <p className="text-base text-slate-600 dark:text-slate-400 leading-relaxed">
               Every detail in DakBox is tuned to keep conversations fast, expressive,
               and strictly private between verified directory members.
             </p>
@@ -1020,7 +1043,7 @@ export function AuthPage({
               return (
                 <article
                   key={feature.title}
-                  className="rounded-2xl border border-white/90 bg-gradient-to-br from-white/90 to-slate-50/75 backdrop-blur-md p-6 shadow-xs ring-1 ring-slate-200/70 transition-all duration-200 hover:-translate-y-0.5 hover:border-blue-200 hover:shadow-md"
+                  className="rounded-2xl border border-white/90 dark:border-slate-800 bg-gradient-to-br from-white/90 to-slate-50/75 dark:from-slate-900/95 dark:to-slate-900/70 backdrop-blur-md p-6 shadow-xs ring-1 ring-slate-200/70 dark:ring-slate-800 transition-all duration-200 hover:-translate-y-0.5 hover:border-blue-200 dark:hover:border-blue-700/70 hover:shadow-md"
                 >
                   <div className="flex items-start gap-4">
                     <div
@@ -1029,10 +1052,10 @@ export function AuthPage({
                       <Icon className="h-5 w-5" />
                     </div>
                     <div className="min-w-0 space-y-1.5">
-                      <h3 className="font-display text-base sm:text-lg font-semibold text-slate-900">
+                      <h3 className="font-display text-base sm:text-lg font-semibold text-slate-900 dark:text-slate-100">
                         {feature.title}
                       </h3>
-                      <p className="text-sm leading-relaxed text-slate-600">
+                      <p className="text-sm leading-relaxed text-slate-600 dark:text-slate-400">
                         {feature.description}
                       </p>
                     </div>
@@ -1046,17 +1069,17 @@ export function AuthPage({
         {/* Privacy & Architecture Section */}
         <section
           id="privacy"
-          className="mx-auto max-w-6xl px-4 sm:px-6 py-12 lg:py-20 border-t border-slate-200/70"
+          className="mx-auto max-w-6xl px-4 sm:px-6 py-12 lg:py-20 border-t border-slate-200/70 dark:border-slate-800/80"
         >
           <div
             id="workspace"
-            className="rounded-3xl border border-slate-200/80 bg-white/80 backdrop-blur-xl p-8 sm:p-10 shadow-sm grid grid-cols-1 lg:grid-cols-12 gap-8 items-center"
+            className="rounded-3xl border border-slate-200/80 dark:border-slate-800 bg-white/80 dark:bg-slate-900/85 backdrop-blur-xl p-8 sm:p-10 shadow-sm grid grid-cols-1 lg:grid-cols-12 gap-8 items-center"
           >
             <div className="lg:col-span-7 space-y-4">
-              <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 [text-wrap:balance]">
+              <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-slate-100 [text-wrap:balance]">
                 Your directory identity stays public. Your personal details stay yours.
               </h2>
-              <p className="text-sm sm:text-base leading-relaxed text-slate-600">
+              <p className="text-sm sm:text-base leading-relaxed text-slate-600 dark:text-slate-400">
                 When you register, DakBox verifies handle availability without
                 exposing private details. Birthday and gender details are stored
                 exclusively inside your private user record, readable and writable
@@ -1076,7 +1099,7 @@ export function AuthPage({
               <button
                 type="button"
                 onClick={() => openAuthModal('login')}
-                className="min-h-[46px] inline-flex items-center justify-center rounded-xl border border-slate-200 bg-white px-5 py-3 text-sm font-semibold text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+                className="min-h-[46px] inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-5 py-3 text-sm font-semibold text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-50 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
               >
                 Sign In
               </button>
@@ -1086,14 +1109,14 @@ export function AuthPage({
       </main>
 
       {/* Quiet Footer */}
-      <footer className="border-t border-slate-200/80 bg-white/70 backdrop-blur-sm">
-        <div className="mx-auto flex max-w-6xl flex-col sm:flex-row items-center justify-between gap-4 px-6 py-6 text-xs text-slate-500">
+      <footer className="border-t border-slate-200/80 dark:border-slate-800 bg-white/70 dark:bg-slate-950/80 backdrop-blur-sm">
+        <div className="mx-auto flex max-w-6xl flex-col sm:flex-row items-center justify-between gap-4 px-6 py-6 text-xs text-slate-500 dark:text-slate-400">
           <div className="flex items-center gap-2.5">
             <DakBoxLogo size="sm" />
-            <span className="font-display text-sm font-semibold text-slate-900">
+            <span className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
               DakBox
             </span>
-            <span aria-hidden="true" className="text-slate-300">
+            <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
               ·
             </span>
             <span>Closed-loop @dakbox.com webmail</span>
@@ -1102,14 +1125,14 @@ export function AuthPage({
             <button
               type="button"
               onClick={() => openAuthModal('login')}
-              className="font-medium text-slate-600 hover:text-slate-900 hover:underline"
+              className="font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:underline"
             >
               Sign In
             </button>
             <button
               type="button"
               onClick={() => openAuthModal('register')}
-              className="font-semibold text-blue-600 hover:text-blue-700 hover:underline"
+              className="font-semibold text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-300 hover:underline"
             >
               Create Account
             </button>
@@ -1127,7 +1150,7 @@ export function AuthPage({
         >
           {/* Backdrop */}
           <div
-            className="fixed inset-0 bg-slate-900/45 backdrop-blur-sm animate-dakbox-fade"
+            className="fixed inset-0 bg-slate-900/45 dark:bg-black/65 backdrop-blur-sm animate-dakbox-fade"
             onClick={() => {
               if (!submitting && !generatedRecoveryKey) {
                 setAuthModalOpen(false);
@@ -1137,11 +1160,11 @@ export function AuthPage({
           />
 
           {/* Modal Card */}
-          <div className="relative z-10 w-full max-w-lg max-h-[92dvh] overflow-y-auto rounded-3xl border border-white/80 bg-white/95 backdrop-blur-xl p-5 sm:p-8 shadow-2xl shadow-slate-900/20 ring-1 ring-slate-200/90 animate-dakbox-modal">
-            <div className="flex items-center justify-between gap-4 pb-5 border-b border-slate-100">
+          <div className="relative z-10 w-full max-w-lg max-h-[92dvh] overflow-y-auto rounded-3xl border border-white/80 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-xl p-5 sm:p-8 shadow-2xl shadow-slate-900/20 dark:shadow-black/50 ring-1 ring-slate-200/90 dark:ring-slate-800 animate-dakbox-modal">
+            <div className="flex items-center justify-between gap-4 pb-5 border-b border-slate-100 dark:border-slate-800">
               <div className="flex items-center gap-2.5">
                 <DakBoxLogo size="sm" />
-                <span className="font-display text-lg font-bold tracking-tight text-slate-900">
+                <span className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100">
                   DakBox
                 </span>
               </div>
@@ -1151,7 +1174,7 @@ export function AuthPage({
                   disabled={submitting}
                   onClick={() => setAuthModalOpen(false)}
                   aria-label="Close authentication modal"
-                  className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-500 transition-colors hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-blue-600"
+                  className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-500 dark:text-slate-300 transition-colors hover:bg-slate-50 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-blue-600"
                 >
                   <X className="h-4 w-4" />
                 </button>
@@ -1161,19 +1184,19 @@ export function AuthPage({
             {generatedRecoveryKey ? (
               <div className="mt-6 space-y-5">
                 <div className="flex items-start gap-3.5">
-                  <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-blue-200 bg-blue-50 text-blue-700">
+                  <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-400">
                     <KeyRound className="h-5 w-5" />
                   </div>
                   <div>
                     <h2
                       id="dakbox-auth-modal-title"
-                      className="font-display text-xl sm:text-2xl font-semibold tracking-tight text-slate-900"
+                      className="font-display text-xl sm:text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100"
                     >
                       Save Your Backup Recovery Key
                     </h2>
-                    <p className="mt-1 text-sm leading-relaxed text-slate-600">
+                    <p className="mt-1 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
                       Your{' '}
-                      <span className="font-mono font-semibold text-slate-800">
+                      <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
                         {createdAccountEmail}
                       </span>{' '}
                       account is ready. Save this one-time key safely—DakBox only stores a SHA-256 hash and cannot display it again.
@@ -1184,23 +1207,23 @@ export function AuthPage({
                 {errorMessage && (
                   <div
                     role="alert"
-                    className="flex items-start gap-3 rounded-xl border border-red-200 bg-red-50/90 p-3.5 text-sm text-red-800"
+                    className="flex items-start gap-3 rounded-xl border border-red-200 dark:border-red-800/70 bg-red-50/90 dark:bg-red-950/50 p-3.5 text-sm text-red-800 dark:text-red-200"
                   >
-                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
                     <span className="leading-relaxed">{errorMessage}</span>
                   </div>
                 )}
 
-                <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-5 space-y-3.5">
-                  <div className="flex items-center justify-between text-xs text-slate-500">
-                    <span className="font-medium text-slate-700">
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/60 p-5 space-y-3.5">
+                  <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                    <span className="font-medium text-slate-700 dark:text-slate-200">
                       Backup Recovery Key
                     </span>
                     <span className="font-mono">SHA-256 protected</span>
                   </div>
 
-                  <div className="rounded-xl border border-slate-300 bg-white px-4 py-3.5 text-center shadow-2xs">
-                    <code className="font-mono text-lg sm:text-xl font-bold tracking-wider text-slate-900 select-all">
+                  <div className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-4 py-3.5 text-center shadow-2xs">
+                    <code className="font-mono text-lg sm:text-xl font-bold tracking-wider text-slate-900 dark:text-slate-100 select-all">
                       {generatedRecoveryKey}
                     </code>
                   </div>
@@ -1209,12 +1232,12 @@ export function AuthPage({
                     <button
                       type="button"
                       onClick={() => void handleCopyGeneratedKey()}
-                      className="flex-1 min-h-[42px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap"
+                      className="flex-1 min-h-[42px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2 text-sm font-semibold text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-50 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white whitespace-nowrap"
                     >
                       {recoveryKeyCopied ? (
                         <>
-                          <Check className="h-4 w-4 text-emerald-600" />
-                          <span className="text-emerald-700">Copied Key</span>
+                          <Check className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                          <span className="text-emerald-700 dark:text-emerald-300">Copied Key</span>
                         </>
                       ) : (
                         <>
@@ -1227,12 +1250,12 @@ export function AuthPage({
                     <button
                       type="button"
                       onClick={handleDownloadGeneratedBackup}
-                      className="flex-1 min-h-[42px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap"
+                      className="flex-1 min-h-[42px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2 text-sm font-semibold text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-50 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white whitespace-nowrap"
                     >
                       {recoveryBackupDownloaded ? (
                         <>
-                          <Check className="h-4 w-4 text-emerald-600" />
-                          <span className="text-emerald-700">
+                          <Check className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                          <span className="text-emerald-700 dark:text-emerald-300">
                             Backup Downloaded
                           </span>
                         </>
@@ -1246,16 +1269,16 @@ export function AuthPage({
                   </div>
                 </div>
 
-                <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-700 transition-colors hover:bg-slate-50/70 select-none">
+                <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-3 text-sm text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-50/70 dark:hover:bg-slate-800/70 select-none">
                   <input
                     type="checkbox"
                     checked={recoveryKeySavedChecked}
                     onChange={(e) =>
                       setRecoveryKeySavedChecked(e.target.checked)
                     }
-                    className="mt-0.5 h-4 w-4 rounded border-slate-300 accent-blue-600 shrink-0"
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 dark:border-slate-600 accent-blue-600 shrink-0"
                   />
-                  <span className="font-medium text-slate-800">
+                  <span className="font-medium text-slate-800 dark:text-slate-200">
                     I have safely saved my Recovery Key
                   </span>
                 </label>
@@ -1285,7 +1308,7 @@ export function AuthPage({
                 <div
                   role="tablist"
                   aria-label="Authentication mode"
-                  className="mt-5 grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1"
+                  className="mt-5 grid grid-cols-2 gap-1 rounded-xl bg-slate-100 dark:bg-slate-800 p-1"
                 >
                   <button
                     type="button"
@@ -1294,8 +1317,8 @@ export function AuthPage({
                     onClick={() => switchMode('login')}
                     className={`min-h-[40px] rounded-lg px-4 py-2 text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
                       mode === 'login'
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
+                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                     }`}
                   >
                     Sign In
@@ -1307,8 +1330,8 @@ export function AuthPage({
                     onClick={() => switchMode('register')}
                     className={`min-h-[40px] rounded-lg px-4 py-2 text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
                       mode === 'register'
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
+                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                     }`}
                   >
                     Create Account
@@ -1320,10 +1343,10 @@ export function AuthPage({
                 {/* Step Progress Bar */}
                 <div className="mt-6 space-y-2.5" aria-label="Registration progress">
                   <div className="flex items-center justify-between text-xs">
-                    <span className="font-semibold text-blue-700 tabular-nums">
+                    <span className="font-semibold text-blue-700 dark:text-blue-400 tabular-nums">
                       Step {step} of 4
                     </span>
-                    <span className="text-slate-500">
+                    <span className="text-slate-500 dark:text-slate-400">
                       {STEP_META[step].label}
                     </span>
                   </div>
@@ -1341,16 +1364,16 @@ export function AuthPage({
                         <div key={stepNum} className="space-y-1">
                           <div
                             className={`h-1.5 rounded-full transition-colors ${
-                              isDone || isCurrent ? 'bg-blue-600' : 'bg-slate-200'
+                              isDone || isCurrent ? 'bg-blue-600' : 'bg-slate-200 dark:bg-slate-700'
                             }`}
                           />
                           <span
                             className={`block text-[11px] truncate ${
                               isCurrent
-                                ? 'font-semibold text-slate-900'
+                                ? 'font-semibold text-slate-900 dark:text-slate-100'
                                 : isDone
-                                ? 'font-medium text-blue-700'
-                                : 'text-slate-400'
+                                ? 'font-medium text-blue-700 dark:text-blue-400'
+                                : 'text-slate-400 dark:text-slate-500'
                             }`}
                           >
                             {STEP_META[stepNum].label}
@@ -1364,11 +1387,11 @@ export function AuthPage({
                 <div className="mt-5">
                   <h2
                     id="dakbox-auth-modal-title"
-                    className="font-display text-2xl font-semibold tracking-tight text-slate-900"
+                    className="font-display text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100"
                   >
                     {STEP_META[step].title}
                   </h2>
-                  <p className="mt-1 text-sm text-slate-600">
+                  <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
                     {STEP_META[step].subtitle}
                   </p>
                 </div>
@@ -1376,9 +1399,9 @@ export function AuthPage({
                 {errorMessage && (
                   <div
                     role="alert"
-                    className="mt-5 flex items-start gap-3 rounded-xl border border-red-200 bg-red-50/90 p-3.5 text-sm text-red-800"
+                    className="mt-5 flex items-start gap-3 rounded-xl border border-red-200 dark:border-red-800/70 bg-red-50/90 dark:bg-red-950/50 p-3.5 text-sm text-red-800 dark:text-red-200"
                   >
-                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
                     <span className="leading-relaxed">{errorMessage}</span>
                   </div>
                 )}
@@ -1394,12 +1417,12 @@ export function AuthPage({
                       <div>
                         <label
                           htmlFor="dakbox-first-name"
-                          className="block text-sm font-medium text-slate-700"
+                          className="block text-sm font-medium text-slate-700 dark:text-slate-300"
                         >
-                          First Name <span className="text-red-600">*</span>
+                          First Name <span className="text-red-600 dark:text-red-400">*</span>
                         </label>
                         <div className="relative mt-1.5">
-                          <User className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                          <User className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
                           <input
                             id="dakbox-first-name"
                             name="firstName"
@@ -1413,7 +1436,7 @@ export function AuthPage({
                               if (errorMessage) setErrorMessage(null);
                             }}
                             placeholder="Rahim"
-                            className="block w-full min-h-[44px] rounded-xl border border-slate-300 bg-white pl-10 pr-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                            className="block w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-10 pr-4 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
                           />
                         </div>
                       </div>
@@ -1421,10 +1444,10 @@ export function AuthPage({
                       <div>
                         <label
                           htmlFor="dakbox-last-name"
-                          className="block text-sm font-medium text-slate-700"
+                          className="block text-sm font-medium text-slate-700 dark:text-slate-300"
                         >
                           Last Name{' '}
-                          <span className="font-normal text-slate-400">
+                          <span className="font-normal text-slate-400 dark:text-slate-500">
                             (optional)
                           </span>
                         </label>
@@ -1440,7 +1463,7 @@ export function AuthPage({
                             if (errorMessage) setErrorMessage(null);
                           }}
                           placeholder="Uddin"
-                          className="mt-1.5 block w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                          className="mt-1.5 block w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-4 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
                         />
                       </div>
 
@@ -1460,7 +1483,7 @@ export function AuthPage({
                   {step === 2 && (
                     <div className="space-y-4">
                       <div>
-                        <span className="block text-sm font-medium text-slate-700">
+                        <span className="block text-sm font-medium text-slate-700 dark:text-slate-300">
                           Birthday
                         </span>
                         <div className="mt-1.5 grid grid-cols-12 gap-2.5">
@@ -1476,7 +1499,7 @@ export function AuthPage({
                                 setBirthMonth(e.target.value);
                                 if (errorMessage) setErrorMessage(null);
                               }}
-                              className="block w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                              className="block w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2.5 text-sm text-slate-900 dark:text-slate-100 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
                             >
                               <option value="">Month</option>
                               {MONTH_OPTIONS.map((m) => (
@@ -1504,7 +1527,7 @@ export function AuthPage({
                                 if (errorMessage) setErrorMessage(null);
                               }}
                               placeholder="Day"
-                              className="block w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm tabular-nums text-slate-900 placeholder:text-slate-400 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                              className="block w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2.5 text-sm tabular-nums text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
                             />
                           </div>
 
@@ -1525,11 +1548,11 @@ export function AuthPage({
                                 if (errorMessage) setErrorMessage(null);
                               }}
                               placeholder="Year"
-                              className="block w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm tabular-nums text-slate-900 placeholder:text-slate-400 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                              className="block w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2.5 text-sm tabular-nums text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
                             />
                           </div>
                         </div>
-                        <p className="mt-1.5 text-xs text-slate-500">
+                        <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
                           You must be at least 13 years old to create a DakBox account.
                         </p>
                       </div>
@@ -1537,7 +1560,7 @@ export function AuthPage({
                       <div>
                         <label
                           htmlFor="dakbox-gender"
-                          className="block text-sm font-medium text-slate-700"
+                          className="block text-sm font-medium text-slate-700 dark:text-slate-300"
                         >
                           Gender
                         </label>
@@ -1549,7 +1572,7 @@ export function AuthPage({
                             setGender(e.target.value);
                             if (errorMessage) setErrorMessage(null);
                           }}
-                          className="mt-1.5 block w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                          className="mt-1.5 block w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-sm text-slate-900 dark:text-slate-100 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
                         >
                           <option value="">Select gender</option>
                           {GENDER_OPTIONS.map((option) => (
@@ -1567,7 +1590,7 @@ export function AuthPage({
                             setErrorMessage(null);
                             setStep(1);
                           }}
-                          className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+                          className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-50 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
                         >
                           <ArrowLeft className="h-4 w-4" />
                           <span>Back</span>
@@ -1588,9 +1611,9 @@ export function AuthPage({
                   {step === 3 && (
                     <div className="space-y-4">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-medium text-slate-500">
+                        <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
                           Available suggestions for{' '}
-                          <span className="text-slate-800">
+                          <span className="text-slate-800 dark:text-slate-200">
                             {buildFullDisplayName(firstName, lastName)}
                           </span>
                         </span>
@@ -1598,7 +1621,7 @@ export function AuthPage({
                           type="button"
                           disabled={suggestionsLoading}
                           onClick={() => void loadAddressSuggestions(true)}
-                          className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-600 hover:text-blue-700 disabled:opacity-50 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 rounded"
+                          className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-300 disabled:opacity-50 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 rounded"
                         >
                           <RefreshCw
                             className={`h-3.5 w-3.5 ${
@@ -1610,8 +1633,8 @@ export function AuthPage({
                       </div>
 
                       {suggestionsLoading ? (
-                        <div className="flex items-center gap-3 rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-5 text-sm text-slate-600">
-                          <Loader2 className="h-4 w-4 animate-spin text-blue-600 shrink-0" />
+                        <div className="flex items-center gap-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/60 px-4 py-5 text-sm text-slate-600 dark:text-slate-300">
+                          <Loader2 className="h-4 w-4 animate-spin text-blue-600 dark:text-blue-400 shrink-0" />
                           <span>Finding available @dakbox.com addresses...</span>
                         </div>
                       ) : (
@@ -1630,8 +1653,8 @@ export function AuthPage({
                                 key={emailOption}
                                 className={`flex cursor-pointer items-center gap-3 rounded-xl border px-4 py-3 text-sm transition-colors min-h-[48px] ${
                                   isSelected
-                                    ? 'border-blue-600 bg-blue-50/50 text-slate-900'
-                                    : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50/60'
+                                    ? 'border-blue-600 bg-blue-50/50 dark:bg-blue-950/40 text-slate-900 dark:text-slate-100'
+                                    : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-600 hover:bg-slate-50/60 dark:hover:bg-slate-800/60'
                                 }`}
                               >
                                 <input
@@ -1654,8 +1677,8 @@ export function AuthPage({
                           <label
                             className={`flex cursor-pointer items-center gap-3 rounded-xl border px-4 py-3 text-sm transition-colors min-h-[48px] ${
                               addressChoice === 'custom'
-                                ? 'border-blue-600 bg-blue-50/50 text-slate-900'
-                                : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50/60'
+                                ? 'border-blue-600 bg-blue-50/50 dark:bg-blue-950/40 text-slate-900 dark:text-slate-100'
+                                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-600 hover:bg-slate-50/60 dark:hover:bg-slate-800/60'
                             }`}
                           >
                             <input
@@ -1676,18 +1699,18 @@ export function AuthPage({
                       )}
 
                       {suggestionsError && (
-                        <p className="text-xs text-amber-700">{suggestionsError}</p>
+                        <p className="text-xs text-amber-700 dark:text-amber-300">{suggestionsError}</p>
                       )}
 
                       {addressChoice === 'custom' && (
                         <div className="pt-1 space-y-2">
                           <label
                             htmlFor="dakbox-custom-username"
-                            className="block text-sm font-medium text-slate-700"
+                            className="block text-sm font-medium text-slate-700 dark:text-slate-300"
                           >
                             Create a DakBox address
                           </label>
-                          <div className="flex items-stretch rounded-xl border border-slate-300 bg-white transition-colors focus-within:border-blue-600 focus-within:ring-2 focus-within:ring-blue-600/15 overflow-hidden">
+                          <div className="flex items-stretch rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 transition-colors focus-within:border-blue-600 focus-within:ring-2 focus-within:ring-blue-600/15 overflow-hidden">
                             <input
                               id="dakbox-custom-username"
                               name="customUsername"
@@ -1703,38 +1726,38 @@ export function AuthPage({
                               }}
                               placeholder="rahim.uddin"
                               aria-describedby="dakbox-custom-domain"
-                              className="min-w-0 flex-1 min-h-[44px] bg-transparent px-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                              className="min-w-0 flex-1 min-h-[44px] bg-transparent px-4 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none"
                             />
                             <span
                               id="dakbox-custom-domain"
-                              className="flex items-center border-l border-slate-200 bg-slate-50 px-3.5 font-mono text-sm font-medium text-slate-600 select-none whitespace-nowrap shrink-0"
+                              className="flex items-center border-l border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 font-mono text-sm font-medium text-slate-600 dark:text-slate-300 select-none whitespace-nowrap shrink-0"
                             >
                               {DAKBOX_DOMAIN}
                             </span>
                           </div>
 
                           {customAvailability === 'checking' && (
-                            <p className="flex items-center gap-1.5 text-xs text-slate-600">
-                              <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600 shrink-0" />
+                            <p className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
+                              <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600 dark:text-blue-400 shrink-0" />
                               <span>{customAvailabilityMsg}</span>
                             </p>
                           )}
                           {customAvailability === 'available' && (
-                            <p className="flex items-center gap-1.5 text-xs font-medium text-emerald-700">
-                              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
+                            <p className="flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+                              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                               <span className="truncate">{customAvailabilityMsg}</span>
                             </p>
                           )}
                           {(customAvailability === 'taken' ||
                             customAvailability === 'invalid' ||
                             customAvailability === 'error') && (
-                            <p className="flex items-center gap-1.5 text-xs font-medium text-red-700">
-                              <AlertCircle className="h-3.5 w-3.5 text-red-600 shrink-0" />
+                            <p className="flex items-center gap-1.5 text-xs font-medium text-red-700 dark:text-red-300">
+                              <AlertCircle className="h-3.5 w-3.5 text-red-600 dark:text-red-400 shrink-0" />
                               <span>{customAvailabilityMsg}</span>
                             </p>
                           )}
                           {customAvailability === 'idle' && (
-                            <p className="text-xs text-slate-500">
+                            <p className="text-xs text-slate-500 dark:text-slate-400">
                               You can use lowercase letters, numbers, dots, underscores, and hyphens.
                             </p>
                           )}
@@ -1748,7 +1771,7 @@ export function AuthPage({
                             setErrorMessage(null);
                             setStep(2);
                           }}
-                          className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+                          className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-50 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
                         >
                           <ArrowLeft className="h-4 w-4" />
                           <span>Back</span>
@@ -1778,11 +1801,11 @@ export function AuthPage({
                   {/* STEP 4: Create a strong password */}
                   {step === 4 && (
                     <div className="space-y-4">
-                      <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-xs">
-                        <span className="text-slate-500 shrink-0">
+                      <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/60 px-3.5 py-2.5 text-xs">
+                        <span className="text-slate-500 dark:text-slate-400 shrink-0">
                           DakBox address
                         </span>
-                        <span className="font-mono font-medium text-slate-900 truncate">
+                        <span className="font-mono font-medium text-slate-900 dark:text-slate-100 truncate">
                           {selectedFullEmail}
                         </span>
                       </div>
@@ -1790,12 +1813,12 @@ export function AuthPage({
                       <div>
                         <label
                           htmlFor="dakbox-reg-password"
-                          className="block text-sm font-medium text-slate-700"
+                          className="block text-sm font-medium text-slate-700 dark:text-slate-300"
                         >
                           Password
                         </label>
                         <div className="relative mt-1.5">
-                          <Lock className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                          <Lock className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
                           <input
                             id="dakbox-reg-password"
                             name="password"
@@ -1809,7 +1832,7 @@ export function AuthPage({
                               if (errorMessage) setErrorMessage(null);
                             }}
                             placeholder="8+ chars, upper, lower & number"
-                            className="block w-full min-h-[44px] rounded-xl border border-slate-300 bg-white pl-10 pr-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                            className="block w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-10 pr-4 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
                           />
                         </div>
                       </div>
@@ -1817,12 +1840,12 @@ export function AuthPage({
                       <div>
                         <label
                           htmlFor="dakbox-reg-confirm-password"
-                          className="block text-sm font-medium text-slate-700"
+                          className="block text-sm font-medium text-slate-700 dark:text-slate-300"
                         >
                           Confirm Password
                         </label>
                         <div className="relative mt-1.5">
-                          <Lock className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                          <Lock className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
                           <input
                             id="dakbox-reg-confirm-password"
                             name="confirmPassword"
@@ -1836,7 +1859,7 @@ export function AuthPage({
                               if (errorMessage) setErrorMessage(null);
                             }}
                             placeholder="Re-enter your password"
-                            className="block w-full min-h-[44px] rounded-xl border border-slate-300 bg-white pl-10 pr-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                            className="block w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-10 pr-4 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
                           />
                         </div>
                       </div>
@@ -1846,17 +1869,17 @@ export function AuthPage({
                         showStrengthBar
                       />
 
-                      <label className="inline-flex cursor-pointer items-center gap-2.5 text-sm text-slate-700 select-none">
+                      <label className="inline-flex cursor-pointer items-center gap-2.5 text-sm text-slate-700 dark:text-slate-300 select-none">
                         <input
                           type="checkbox"
                           checked={showRegPassword}
                           onChange={(e) => setShowRegPassword(e.target.checked)}
-                          className="h-4 w-4 rounded border-slate-300 accent-blue-600"
+                          className="h-4 w-4 rounded border-slate-300 dark:border-slate-600 accent-blue-600"
                         />
                         <span>Show password</span>
                       </label>
 
-                      <div className="border-t border-slate-200/80 pt-4">
+                      <div className="border-t border-slate-200/80 dark:border-slate-800 pt-4">
                         <RecoveryGmailOtpVerifier
                           idPrefix="signup"
                           emailValue={recoveryGmail}
@@ -1885,7 +1908,7 @@ export function AuthPage({
                             setErrorMessage(null);
                             setStep(3);
                           }}
-                          className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+                          className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-50 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
                         >
                           <ArrowLeft className="h-4 w-4" />
                           <span>Back</span>
@@ -1922,11 +1945,11 @@ export function AuthPage({
                 <div className="mt-6">
                   <h2
                     id="dakbox-auth-modal-title"
-                    className="font-display text-2xl font-semibold tracking-tight text-slate-900"
+                    className="font-display text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100"
                   >
                     Sign in to DakBox
                   </h2>
-                  <p className="mt-1.5 text-sm text-slate-600">
+                  <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400">
                     Enter your DakBox username and password to open your mailbox.
                   </p>
                 </div>
@@ -1934,9 +1957,9 @@ export function AuthPage({
                 {isLoginLockedOut && (
                   <div
                     role="alert"
-                    className="mt-5 flex items-start gap-3 rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-sm font-medium text-amber-950"
+                    className="mt-5 flex items-start gap-3 rounded-xl border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/50 p-3.5 text-sm font-medium text-amber-950 dark:text-amber-200"
                   >
-                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
                     <span className="leading-relaxed">
                       Too many failed sign-in attempts. Please wait{' '}
                       <span className="font-mono font-bold tabular-nums">
@@ -1950,9 +1973,9 @@ export function AuthPage({
                 {errorMessage && !isLoginLockedOut && (
                   <div
                     role="alert"
-                    className="mt-5 flex items-start gap-3 rounded-xl border border-red-200 bg-red-50/90 p-3.5 text-sm text-red-800"
+                    className="mt-5 flex items-start gap-3 rounded-xl border border-red-200 dark:border-red-800/70 bg-red-50/90 dark:bg-red-950/50 p-3.5 text-sm text-red-800 dark:text-red-200"
                   >
-                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
                     <span className="leading-relaxed">{errorMessage}</span>
                   </div>
                 )}
@@ -1965,11 +1988,11 @@ export function AuthPage({
                   <div>
                     <label
                       htmlFor="dakbox-username"
-                      className="block text-sm font-medium text-slate-700"
+                      className="block text-sm font-medium text-slate-700 dark:text-slate-300"
                     >
                       Username
                     </label>
-                    <div className="mt-1.5 flex items-stretch rounded-xl border border-slate-300 bg-white transition-colors focus-within:border-blue-600 focus-within:ring-2 focus-within:ring-blue-600/15 overflow-hidden">
+                    <div className="mt-1.5 flex items-stretch rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 transition-colors focus-within:border-blue-600 focus-within:ring-2 focus-within:ring-blue-600/15 overflow-hidden">
                       <input
                         id="dakbox-username"
                         name="username"
@@ -1987,25 +2010,25 @@ export function AuthPage({
                         }}
                         placeholder="rahim"
                         aria-describedby="dakbox-domain-suffix"
-                        className="min-w-0 flex-1 min-h-[44px] bg-transparent px-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none disabled:bg-slate-50"
+                        className="min-w-0 flex-1 min-h-[44px] bg-transparent px-4 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none disabled:bg-slate-50 dark:disabled:bg-slate-900"
                       />
                       <span
                         id="dakbox-domain-suffix"
-                        className="flex items-center border-l border-slate-200 bg-slate-50 px-3.5 font-mono text-sm font-medium text-slate-600 select-none whitespace-nowrap shrink-0"
+                        className="flex items-center border-l border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 font-mono text-sm font-medium text-slate-600 dark:text-slate-300 select-none whitespace-nowrap shrink-0"
                       >
                         {DAKBOX_DOMAIN}
                       </span>
                     </div>
                     {loginPreviewEmail ? (
-                      <p className="mt-1.5 flex items-center gap-1.5 text-xs text-slate-500">
-                        <CheckCircle2 className="h-3.5 w-3.5 text-blue-600 shrink-0" />
+                      <p className="mt-1.5 flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                        <CheckCircle2 className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
                         <span>Address:</span>
-                        <span className="font-mono font-medium text-slate-700 truncate">
+                        <span className="font-mono font-medium text-slate-700 dark:text-slate-200 truncate">
                           {loginPreviewEmail}
                         </span>
                       </p>
                     ) : (
-                      <p className="mt-1.5 text-xs text-slate-500">
+                      <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
                         Enter your DakBox handle without external domains.
                       </p>
                     )}
@@ -2014,12 +2037,12 @@ export function AuthPage({
                   <div>
                     <label
                       htmlFor="dakbox-password"
-                      className="block text-sm font-medium text-slate-700"
+                      className="block text-sm font-medium text-slate-700 dark:text-slate-300"
                     >
                       Password
                     </label>
                     <div className="relative mt-1.5">
-                      <Lock className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                      <Lock className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
                       <input
                         id="dakbox-password"
                         name="password"
@@ -2034,7 +2057,7 @@ export function AuthPage({
                           if (errorMessage) setErrorMessage(null);
                         }}
                         placeholder="Enter your password"
-                        className="block w-full min-h-[44px] rounded-xl border border-slate-300 bg-white pl-10 pr-11 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50"
+                        className="block w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-10 pr-11 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50 dark:disabled:bg-slate-900"
                       />
                       <button
                         type="button"
@@ -2042,7 +2065,7 @@ export function AuthPage({
                         aria-label={
                           showLoginPassword ? 'Hide password' : 'Show password'
                         }
-                        className="absolute right-2 top-1/2 -translate-y-1/2 flex h-9 w-9 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-2 focus-visible:outline-blue-600"
+                        className="absolute right-2 top-1/2 -translate-y-1/2 flex h-9 w-9 items-center justify-center rounded-lg text-slate-400 dark:text-slate-500 transition-colors hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-700 dark:hover:text-slate-200 focus-visible:outline-2 focus-visible:outline-blue-600"
                       >
                         {showLoginPassword ? (
                           <EyeOff className="h-4 w-4" />
@@ -2058,7 +2081,7 @@ export function AuthPage({
                           setErrorMessage(null);
                           setRecoveryViewOpen(true);
                         }}
-                        className="text-xs font-semibold text-blue-600 hover:text-blue-700 hover:underline focus-visible:outline-2 focus-visible:outline-blue-600 rounded"
+                        className="text-xs font-semibold text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-300 hover:underline focus-visible:outline-2 focus-visible:outline-blue-600 rounded"
                       >
                         Forgot Password?
                       </button>
@@ -2090,14 +2113,14 @@ export function AuthPage({
               </>
             )}
 
-              <div className="mt-6 border-t border-slate-100 pt-5 text-center text-sm text-slate-600">
+              <div className="mt-6 border-t border-slate-100 dark:border-slate-800 pt-5 text-center text-sm text-slate-600 dark:text-slate-400">
                 {mode === 'register' ? (
                   <span>
                     Already have a DakBox address?{' '}
                     <button
                       type="button"
                       onClick={() => switchMode('login')}
-                      className="font-semibold text-blue-600 hover:text-blue-700 hover:underline focus-visible:outline-2 focus-visible:outline-blue-600"
+                      className="font-semibold text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-300 hover:underline focus-visible:outline-2 focus-visible:outline-blue-600"
                     >
                       Sign in
                     </button>
@@ -2108,7 +2131,7 @@ export function AuthPage({
                     <button
                       type="button"
                       onClick={() => switchMode('register')}
-                      className="font-semibold text-blue-600 hover:text-blue-700 hover:underline focus-visible:outline-2 focus-visible:outline-blue-600"
+                      className="font-semibold text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-300 hover:underline focus-visible:outline-2 focus-visible:outline-blue-600"
                     >
                       Create an account
                     </button>

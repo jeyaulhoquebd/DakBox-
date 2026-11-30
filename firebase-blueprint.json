@@ -213,6 +213,11 @@
           "description": "Mailbox folder for this document copy.",
           "enum": ["inbox", "sent", "trash", "vault"]
         },
+        "previousFolder": {
+          "type": "string",
+          "description": "Original folder before the message was moved to Trash, used when restoring.",
+          "enum": [null, "inbox", "sent", "vault"]
+        },
         "isRead": {
           "type": "boolean",
           "description": "Whether the owner has read this message."

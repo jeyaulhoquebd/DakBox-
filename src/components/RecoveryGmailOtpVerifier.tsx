@@ -260,14 +260,14 @@ export function RecoveryGmailOtpVerifier({
       <div>
         <label
           htmlFor={`${idPrefix}-recovery-gmail`}
-          className="block text-sm font-medium text-slate-700"
+          className="block text-sm font-medium text-slate-700 dark:text-slate-200"
         >
-          {label} <span className="text-red-600">*</span>
+          {label} <span className="text-red-600 dark:text-red-400">*</span>
         </label>
 
         <div className="mt-1.5 flex flex-col sm:flex-row items-stretch gap-2">
           <div className="relative flex-1 min-w-0">
-            <Mail className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <Mail className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
             <input
               id={`${idPrefix}-recovery-gmail`}
               name="recoveryGmail"
@@ -284,7 +284,7 @@ export function RecoveryGmailOtpVerifier({
                 }
               }}
               placeholder="example@gmail.com"
-              className="block w-full min-h-[44px] rounded-xl border border-slate-300 bg-white pl-10 pr-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50"
+              className="block w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-10 pr-4 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:border-blue-600 dark:focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50 dark:disabled:bg-slate-900"
             />
           </div>
 
@@ -292,7 +292,7 @@ export function RecoveryGmailOtpVerifier({
             type="button"
             disabled={isBusy || isCooldownLocked || !emailValue.trim()}
             onClick={() => void handleSendOtp()}
-            className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-blue-200 bg-blue-50/90 px-4 py-2.5 text-xs sm:text-sm font-semibold text-blue-700 transition-colors hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-55 whitespace-nowrap shrink-0"
+            className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-blue-200 dark:border-blue-800/80 bg-blue-50/90 dark:bg-blue-950/60 px-4 py-2.5 text-xs sm:text-sm font-semibold text-blue-700 dark:text-blue-300 transition-colors hover:bg-blue-100 dark:hover:bg-blue-900/60 disabled:cursor-not-allowed disabled:opacity-55 whitespace-nowrap shrink-0"
           >
             {sendingOtp ? (
               <>
@@ -315,7 +315,7 @@ export function RecoveryGmailOtpVerifier({
         </div>
 
         {helperText && (
-          <p className="mt-1.5 text-xs text-slate-500 leading-relaxed">
+          <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
             {helperText}
           </p>
         )}
@@ -324,9 +324,9 @@ export function RecoveryGmailOtpVerifier({
       {isCooldownLocked && (
         <div
           role="alert"
-          className="flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs font-medium text-amber-950"
+          className="flex items-start gap-2.5 rounded-xl border border-amber-300 dark:border-amber-700/80 bg-amber-50 dark:bg-amber-950/50 px-3.5 py-2.5 text-xs font-medium text-amber-950 dark:text-amber-200"
         >
-          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
           <span className="leading-relaxed">
             Too many failed verification attempts. Try again in{' '}
             <span className="font-mono font-bold tabular-nums">
@@ -340,9 +340,9 @@ export function RecoveryGmailOtpVerifier({
       {statusError && !isCooldownLocked && (
         <div
           role="alert"
-          className="flex items-start gap-2.5 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800"
+          className="flex items-start gap-2.5 rounded-xl border border-red-200 dark:border-red-800/80 bg-red-50 dark:bg-red-950/50 px-3.5 py-2.5 text-xs text-red-800 dark:text-red-200"
         >
-          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
           <span className="leading-relaxed">{statusError}</span>
         </div>
       )}
@@ -350,9 +350,9 @@ export function RecoveryGmailOtpVerifier({
       {isCurrentEmailVerified && (
         <div
           role="status"
-          className="flex items-center gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-medium text-emerald-800"
+          className="flex items-center gap-2.5 rounded-xl border border-emerald-200 dark:border-emerald-800/80 bg-emerald-50 dark:bg-emerald-950/50 px-3.5 py-2.5 text-xs font-medium text-emerald-800 dark:text-emerald-200"
         >
-          <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+          <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
           <span className="truncate">
             Verified:{' '}
             <span className="font-mono font-semibold">{verifiedEmail}</span>
@@ -361,11 +361,11 @@ export function RecoveryGmailOtpVerifier({
       )}
 
       {otpChallenge && !isCurrentEmailVerified && (
-        <div className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50/80 p-4">
+        <div className="space-y-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/70 p-4">
           {otpChallenge.isTestMode ? (
             <div
               role="status"
-              className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs font-medium text-amber-950"
+              className="rounded-xl border border-amber-300 dark:border-amber-700/80 bg-amber-50 dark:bg-amber-950/50 px-3.5 py-2.5 text-xs font-medium text-amber-950 dark:text-amber-200"
             >
               [TEST MODE - Configure EmailJS for real Gmail] Your OTP is:{' '}
               <span className="font-mono font-bold tracking-wider">
@@ -376,24 +376,24 @@ export function RecoveryGmailOtpVerifier({
             statusNotice && (
               <div
                 role="status"
-                className="flex items-start gap-2 rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2.5 text-xs text-blue-900"
+                className="flex items-start gap-2 rounded-xl border border-blue-200 dark:border-blue-800/80 bg-blue-50 dark:bg-blue-950/50 px-3.5 py-2.5 text-xs text-blue-900 dark:text-blue-200"
               >
-                <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-blue-600" />
+                <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
                 <span>{statusNotice}</span>
               </div>
             )
           )}
 
-          <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
+          <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
             <span>
               Code sent to{' '}
-              <span className="font-mono font-medium text-slate-700">
+              <span className="font-mono font-medium text-slate-700 dark:text-slate-200">
                 {otpChallenge.targetEmail}
               </span>
             </span>
             <span
               className={`font-mono font-semibold tabular-nums shrink-0 ${
-                isExpired ? 'text-red-600' : 'text-slate-700'
+                isExpired ? 'text-red-600 dark:text-red-400' : 'text-slate-700 dark:text-slate-200'
               }`}
             >
               {isExpired ? 'Expired' : formatRemainingMs(remainingMs)}
@@ -402,7 +402,7 @@ export function RecoveryGmailOtpVerifier({
 
           <div className="flex flex-col sm:flex-row items-stretch gap-2">
             <div className="relative flex-1 min-w-0">
-              <KeyRound className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+              <KeyRound className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
               <input
                 id={`${idPrefix}-otp-code`}
                 type="text"
@@ -424,7 +424,7 @@ export function RecoveryGmailOtpVerifier({
                 }}
                 placeholder="Enter 6-digit OTP"
                 aria-label="6-digit verification code"
-                className="block w-full min-h-[44px] rounded-xl border border-slate-300 bg-white pl-10 pr-4 py-2 font-mono text-sm tracking-[0.25em] text-slate-900 placeholder:tracking-normal placeholder:font-sans placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-100"
+                className="block w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pl-10 pr-4 py-2 font-mono text-sm tracking-[0.25em] text-slate-900 dark:text-slate-100 placeholder:tracking-normal placeholder:font-sans placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-600 dark:focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-100 dark:disabled:bg-slate-800"
               />
             </div>
 

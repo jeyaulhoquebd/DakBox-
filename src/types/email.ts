@@ -1,5 +1,5 @@
 export type EmailFolder = 'inbox' | 'sent' | 'trash' | 'vault';
-export type MailboxNavFolder = 'inbox' | 'starred' | 'sent' | 'vault';
+export type MailboxNavFolder = 'inbox' | 'starred' | 'sent' | 'vault' | 'trash';
 export type DestructDurationSeconds = 60 | 600 | 3600 | 86400;
 
 export const DESTRUCT_TIMER_OPTIONS: ReadonlyArray<{
@@ -25,6 +25,7 @@ export interface DakBoxEmail {
   subject: string;
   body: string;
   folder: EmailFolder;
+  previousFolder?: 'inbox' | 'sent' | 'vault' | null;
   isRead: boolean;
   isStarred: boolean;
   type?: 'user_mail';

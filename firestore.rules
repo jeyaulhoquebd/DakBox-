@@ -112,6 +112,7 @@ service cloud.firestore {
           'subject',
           'body',
           'folder',
+          'previousFolder',
           'isRead',
           'isStarred',
           'type',
@@ -144,6 +145,7 @@ service cloud.firestore {
         && (!('recipientEmail' in data) || isValidDakBoxEmail(data.recipientEmail))
         && (!('recipientName' in data) || (data.recipientName is string && data.recipientName.size() >= 1 && data.recipientName.size() <= 80))
         && (!('folder' in data) || (data.folder in ['inbox', 'sent', 'trash', 'vault']))
+        && (!('previousFolder' in data) || data.previousFolder == null || (data.previousFolder in ['inbox', 'sent', 'vault']))
         && (!('isRead' in data) || data.isRead is bool)
         && (!('isStarred' in data) || data.isStarred is bool)
         && (!('type' in data) || (data.type is string && data.type == 'user_mail'))
@@ -284,6 +286,7 @@ service cloud.firestore {
         && isValidEmailMessage(incoming())
         && incoming().senderUid == request.auth.uid
         && (!('expiresAt' in incoming()))
+        && (!('previousFolder' in incoming()) || incoming().previousFolder == null)
         && (!('createdAt' in incoming()) || incoming().createdAt == request.time)
         && (!('senderEmail' in incoming())
           || incoming().senderEmail == request.auth.token.email
@@ -298,7 +301,7 @@ service cloud.firestore {
             || get(/databases/$(database)/documents/user_directory/$(incoming().recipientEmail)).data.uid == incoming().ownerUid)
         ));
 
-      // Allow owner/sender/recipient scoped updates for state, reactions, read receipts, self-destruct activation, and sender edits
+      // Allow owner/sender/recipient scoped updates for state, trash/restore, reactions, read receipts, self-destruct activation, and sender edits
       allow update: if isSignedIn()
         && isValidId(emailId)
         && resource != null
@@ -313,11 +316,13 @@ service cloud.firestore {
               'isRead',
               'isStarred',
               'folder',
+              'previousFolder',
               'updatedAt',
               'readAt',
               'reactions',
               'expiresAt'
             ])
+            && (!('previousFolder' in incoming()) || incoming().previousFolder == null || (incoming().folder == 'trash' && incoming().previousFolder in ['inbox', 'sent', 'vault']))
             && (!('readAt' in incoming()) || (('readAt' in existing()) && incoming().readAt == existing().readAt) || incoming().readAt == request.time)
             && (!incoming().diff(existing()).affectedKeys().hasAny(['expiresAt']) || (existing().recipientUid == request.auth.uid && 'destructDurationSeconds' in existing() && existing().destructDurationSeconds != null && !('expiresAt' in existing()))))
           || (existing().senderUid == request.auth.uid

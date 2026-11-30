@@ -47,17 +47,17 @@ export class ErrorBoundary extends React.Component<
       }
 
       return (
-        <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
-          <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-8 shadow-sm">
+        <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-6">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 shadow-sm">
             <div className="flex items-start gap-4">
-              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-red-50 text-red-600">
+              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-red-50 dark:bg-red-950/60 text-red-600 dark:text-red-400">
                 <AlertTriangle className="h-5 w-5" />
               </div>
               <div className="min-w-0 flex-1">
-                <h1 className="font-display text-lg font-semibold text-slate-900">
+                <h1 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
                   Something went wrong
                 </h1>
-                <p className="mt-2 text-sm leading-relaxed text-slate-600 break-words">
+                <p className="mt-2 text-sm leading-relaxed text-slate-600 dark:text-slate-300 break-words">
                   {readableMessage}
                 </p>
                 <button

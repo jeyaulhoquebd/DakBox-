@@ -22,19 +22,19 @@ export function PasswordRequirementsChecklist({
   ];
 
   return (
-    <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/75 p-3.5">
+    <div className="space-y-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/75 dark:bg-slate-950/70 p-3.5">
       {showStrengthBar && (
         <>
           <div className="flex items-center justify-between text-xs">
-            <span className="font-medium text-slate-600">Password requirements</span>
+            <span className="font-medium text-slate-600 dark:text-slate-300">Password requirements</span>
             {password.length > 0 && (
               <span
                 className={`font-semibold ${
                   strength.score === 3
-                    ? 'text-emerald-700'
+                    ? 'text-emerald-700 dark:text-emerald-400'
                     : strength.score === 2
-                    ? 'text-amber-700'
-                    : 'text-red-700'
+                    ? 'text-amber-700 dark:text-amber-400'
+                    : 'text-red-700 dark:text-red-400'
                 }`}
               >
                 {strength.label}
@@ -47,7 +47,7 @@ export function PasswordRequirementsChecklist({
               const active = strength.score >= segment;
               const barColor =
                 strength.score === 3
-                  ? 'bg-emerald-600'
+                  ? 'bg-emerald-600 dark:bg-emerald-500'
                   : strength.score === 2
                   ? 'bg-amber-500'
                   : 'bg-red-500';
@@ -55,7 +55,7 @@ export function PasswordRequirementsChecklist({
                 <div
                   key={segment}
                   className={`h-1.5 rounded-full transition-colors ${
-                    active ? barColor : 'bg-slate-200'
+                    active ? barColor : 'bg-slate-200 dark:bg-slate-800'
                   }`}
                 />
               );
@@ -72,13 +72,15 @@ export function PasswordRequirementsChecklist({
           <li
             key={item.label}
             className={`inline-flex items-center gap-1.5 transition-colors ${
-              item.met ? 'font-medium text-emerald-700' : 'text-slate-500'
+              item.met
+                ? 'font-medium text-emerald-700 dark:text-emerald-400'
+                : 'text-slate-500 dark:text-slate-400'
             }`}
           >
             {item.met ? (
-              <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+              <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
             ) : (
-              <Circle className="h-3 w-3 shrink-0 text-slate-300" />
+              <Circle className="h-3 w-3 shrink-0 text-slate-300 dark:text-slate-600" />
             )}
             <span>{item.label}</span>
           </li>

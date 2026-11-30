@@ -7,9 +7,10 @@ import {
   serverTimestamp,
   writeBatch,
 } from 'firebase/firestore';
-import EmojiPicker, { EmojiClickData } from 'emoji-picker-react';
-import { AlertCircle, ChevronDown, Hourglass, Loader2, Send, Smile, X } from 'lucide-react';
+import EmojiPicker, { EmojiClickData, Theme } from 'emoji-picker-react';
+import { AlertCircle, ChevronDown, Hourglass, Loader2, Send, Smile, Trash2, X } from 'lucide-react';
 import { db } from '../firebase.js';
+import { useDakBoxTheme } from '../contexts/ThemeContext';
 import {
   DESTRUCT_TIMER_OPTIONS,
   DestructDurationSeconds,
@@ -47,8 +48,62 @@ interface ComposeModalProps {
   onEmailSent: (payload: SentEmailPayload) => void;
 }
 
+interface ComposeDraft {
+  fromEmail: string;
+  recipientInput: string;
+  subject: string;
+  body: string;
+  destructDurationSeconds: DestructDurationSeconds | null;
+  updatedAt: number;
+}
+
 const SUBJECT_MAX_LENGTH = 200;
 const BODY_MAX_LENGTH = 10000;
+
+function getDraftStorageKey(uid: string): string {
+  return `dakbox_compose_draft_${uid}`;
+}
+
+function isValidDestructDuration(
+  value: unknown
+): value is DestructDurationSeconds {
+  return value === 60 || value === 600 || value === 3600 || value === 86400;
+}
+
+function readStoredDraft(uid: string): ComposeDraft | null {
+  if (typeof window === 'undefined' || !uid) return null;
+  try {
+    const raw = window.localStorage.getItem(getDraftStorageKey(uid));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ComposeDraft>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      fromEmail: typeof parsed.fromEmail === 'string' ? parsed.fromEmail : '',
+      recipientInput:
+        typeof parsed.recipientInput === 'string' ? parsed.recipientInput : '',
+      subject: typeof parsed.subject === 'string' ? parsed.subject : '',
+      body: typeof parsed.body === 'string' ? parsed.body : '',
+      destructDurationSeconds: isValidDestructDuration(
+        parsed.destructDurationSeconds
+      )
+        ? parsed.destructDurationSeconds
+        : null,
+      updatedAt:
+        typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function removeStoredDraft(uid: string): void {
+  if (typeof window === 'undefined' || !uid) return;
+  try {
+    window.localStorage.removeItem(getDraftStorageKey(uid));
+  } catch {
+    // Ignore storage removal errors
+  }
+}
 
 export function ComposeModal({
   isOpen,
@@ -58,6 +113,7 @@ export function ComposeModal({
   onClose,
   onEmailSent,
 }: ComposeModalProps) {
+  const { isDark } = useDakBoxTheme();
   const primaryEmail = (currentUser.email || '').toLowerCase().trim();
   const [fromEmail, setFromEmail] = useState(primaryEmail);
   const [recipientInput, setRecipientInput] = useState('');
@@ -70,6 +126,7 @@ export function ComposeModal({
   const [error, setError] = useState<string | null>(null);
   const [fatalError, setFatalError] = useState<Error | null>(null);
 
+  const hydratedUidRef = useRef<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const selectionRef = useRef<{ start: number; end: number }>({
     start: 0,
@@ -82,6 +139,63 @@ export function ComposeModal({
     throw fatalError;
   }
 
+  // Hydrate saved draft from localStorage when user changes
+  useEffect(() => {
+    hydratedUidRef.current = null;
+    const saved = readStoredDraft(currentUser.uid);
+    if (saved) {
+      setFromEmail(saved.fromEmail || primaryEmail);
+      setRecipientInput(saved.recipientInput);
+      setSubject(saved.subject);
+      setBody(saved.body);
+      setDestructDurationSeconds(saved.destructDurationSeconds);
+    } else {
+      setFromEmail(primaryEmail);
+      setRecipientInput('');
+      setSubject('');
+      setBody('');
+      setDestructDurationSeconds(null);
+    }
+    setError(null);
+    setShowEmojiPicker(false);
+    hydratedUidRef.current = currentUser.uid;
+  }, [currentUser.uid, primaryEmail]);
+
+  // Auto-save unsent draft to localStorage
+  useEffect(() => {
+    if (hydratedUidRef.current !== currentUser.uid) return;
+    const hasContent = Boolean(
+      recipientInput.trim() || subject.trim() || body.trim()
+    );
+    if (!hasContent) {
+      removeStoredDraft(currentUser.uid);
+      return;
+    }
+    try {
+      const payload: ComposeDraft = {
+        fromEmail,
+        recipientInput,
+        subject,
+        body,
+        destructDurationSeconds,
+        updatedAt: Date.now(),
+      };
+      window.localStorage.setItem(
+        getDraftStorageKey(currentUser.uid),
+        JSON.stringify(payload)
+      );
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
+  }, [
+    currentUser.uid,
+    fromEmail,
+    recipientInput,
+    subject,
+    body,
+    destructDurationSeconds,
+  ]);
+
   useEffect(() => {
     if (!isOpen) return;
 
@@ -90,6 +204,7 @@ export function ComposeModal({
         if (showEmojiPicker) {
           setShowEmojiPicker(false);
         } else if (!sending) {
+          setError(null);
           onClose();
         }
       }
@@ -126,6 +241,10 @@ export function ComposeModal({
   }, [isOpen, fromEmail, primaryEmail, aliases]);
 
   if (!isOpen) return null;
+
+  const hasDraftContent = Boolean(
+    recipientInput.trim() || subject.trim() || body.trim()
+  );
 
   const syncCursorPosition = () => {
     const el = textareaRef.current;
@@ -168,12 +287,23 @@ export function ComposeModal({
     });
   };
 
+  const handleClosePreserveDraft = () => {
+    if (sending) return;
+    setError(null);
+    setShowEmojiPicker(false);
+    onClose();
+  };
+
   const handleDiscard = () => {
     if (sending) return;
     setError(null);
     setShowEmojiPicker(false);
+    setRecipientInput('');
+    setSubject('');
+    setBody('');
     setFromEmail(primaryEmail);
     setDestructDurationSeconds(null);
+    removeStoredDraft(currentUser.uid);
     onClose();
   };
 
@@ -341,6 +471,7 @@ export function ComposeModal({
       destructDurationSeconds,
     });
 
+    removeStoredDraft(currentUser.uid);
     setRecipientInput('');
     setSubject('');
     setBody('');
@@ -356,26 +487,34 @@ export function ComposeModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/45 p-0 sm:p-6 backdrop-blur-[2px] animate-dakbox-fade"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/45 dark:bg-black/65 p-0 sm:p-6 backdrop-blur-[2px] animate-dakbox-fade"
       role="dialog"
       aria-modal="true"
       aria-labelledby="compose-modal-title"
     >
-      <div className="relative flex w-full max-w-2xl flex-col rounded-t-2xl sm:rounded-2xl border border-slate-200 bg-white shadow-xl max-h-[92dvh] animate-dakbox-modal">
+      <div className="relative flex w-full max-w-2xl flex-col rounded-t-2xl sm:rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl dark:shadow-black/50 max-h-[92dvh] animate-dakbox-modal">
         {/* Modal Header */}
-        <div className="flex items-center justify-between gap-4 border-b border-slate-200 px-4 sm:px-6 py-4">
-          <h2
-            id="compose-modal-title"
-            className="font-display text-base font-semibold text-slate-900"
-          >
-            New Message
-          </h2>
+        <div className="flex items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6 py-4">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <h2
+              id="compose-modal-title"
+              className="font-display text-base font-semibold text-slate-900 dark:text-slate-100"
+            >
+              New Message
+            </h2>
+            {hasDraftContent && (
+              <span className="rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                Draft saved
+              </span>
+            )}
+          </div>
           <button
             type="button"
-            onClick={handleDiscard}
+            onClick={handleClosePreserveDraft}
             disabled={sending}
-            aria-label="Close compose dialog"
-            className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
+            aria-label="Close compose dialog and save draft"
+            title="Close (draft saved automatically)"
+            className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 transition-colors hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white disabled:opacity-50"
           >
             <X className="h-4 w-4" />
           </button>
@@ -391,9 +530,9 @@ export function ComposeModal({
             {error && (
               <div
                 role="alert"
-                className="flex items-start gap-2.5 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
+                className="flex items-start gap-2.5 rounded-xl border border-red-200 dark:border-red-800/70 bg-red-50 dark:bg-red-950/50 px-4 py-3 text-sm text-red-800 dark:text-red-200"
               >
-                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
                 <span>{error}</span>
               </div>
             )}
@@ -401,7 +540,7 @@ export function ComposeModal({
             <div>
               <label
                 htmlFor="compose-from"
-                className="block text-xs font-medium text-slate-600"
+                className="block text-xs font-medium text-slate-600 dark:text-slate-400"
               >
                 From
               </label>
@@ -412,33 +551,40 @@ export function ComposeModal({
                   disabled={sending}
                   value={fromEmail}
                   onChange={(e) => setFromEmail(e.target.value)}
-                  className={`block w-full min-h-[42px] appearance-none rounded-xl border px-3.5 pr-9 py-2 text-sm font-medium focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50 cursor-pointer ${
+                  className={`block w-full min-h-[42px] appearance-none rounded-xl border px-3.5 pr-9 py-2 text-sm font-medium focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50 dark:disabled:bg-slate-900 cursor-pointer ${
                     fromEmail !== primaryEmail
-                      ? 'border-violet-300 bg-violet-50/70 text-violet-950'
-                      : 'border-slate-300 bg-white text-slate-900'
+                      ? 'border-violet-300 dark:border-violet-700/70 bg-violet-50/70 dark:bg-violet-950/50 text-violet-950 dark:text-violet-200'
+                      : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100'
                   }`}
                 >
-                  <option value={primaryEmail}>
+                  <option
+                    value={primaryEmail}
+                    className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                  >
                     {(senderDisplayName || currentUser.displayName || primaryEmail).trim()} &lt;{primaryEmail}&gt;
                   </option>
                   {aliases.map((aliasEmail) => (
-                    <option key={aliasEmail} value={aliasEmail}>
+                    <option
+                      key={aliasEmail}
+                      value={aliasEmail}
+                      className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                    >
                       🎭 Anonymous Alias &lt;{aliasEmail}&gt;
                     </option>
                   ))}
                 </select>
-                <ChevronDown className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <ChevronDown className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
               </div>
             </div>
 
             <div>
               <label
                 htmlFor="compose-to"
-                className="block text-xs font-medium text-slate-600"
+                className="block text-xs font-medium text-slate-600 dark:text-slate-400"
               >
                 To
               </label>
-              <div className="mt-1.5 flex items-stretch rounded-xl border border-slate-300 bg-white focus-within:border-blue-600 focus-within:ring-2 focus-within:ring-blue-600/15 overflow-hidden">
+              <div className="mt-1.5 flex items-stretch rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 focus-within:border-blue-600 focus-within:ring-2 focus-within:ring-blue-600/15 overflow-hidden">
                 <input
                   id="compose-to"
                   type="text"
@@ -452,10 +598,10 @@ export function ComposeModal({
                     if (error) setError(null);
                   }}
                   placeholder="username or colleague@dakbox.com"
-                  className="min-w-0 flex-1 min-h-[42px] px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none disabled:bg-slate-50"
+                  className="min-w-0 flex-1 min-h-[42px] bg-transparent px-3.5 py-2 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none disabled:bg-slate-50 dark:disabled:bg-slate-900"
                 />
                 {!hasAtSymbol && (
-                  <span className="flex items-center border-l border-slate-200 bg-slate-50 px-3 font-mono text-xs font-medium text-slate-600 whitespace-nowrap shrink-0">
+                  <span className="flex items-center border-l border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 font-mono text-xs font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap shrink-0">
                     {DAKBOX_DOMAIN}
                   </span>
                 )}
@@ -465,7 +611,7 @@ export function ComposeModal({
             <div>
               <label
                 htmlFor="compose-subject"
-                className="block text-xs font-medium text-slate-600"
+                className="block text-xs font-medium text-slate-600 dark:text-slate-400"
               >
                 Subject
               </label>
@@ -480,7 +626,7 @@ export function ComposeModal({
                   if (error) setError(null);
                 }}
                 placeholder="Write a subject..."
-                className="mt-1.5 block w-full min-h-[42px] rounded-xl border border-slate-300 px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50"
+                className="mt-1.5 block w-full min-h-[42px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50 dark:disabled:bg-slate-900"
               />
             </div>
 
@@ -488,11 +634,11 @@ export function ComposeModal({
               <div className="flex items-center justify-between">
                 <label
                   htmlFor="compose-body"
-                  className="block text-xs font-medium text-slate-600"
+                  className="block text-xs font-medium text-slate-600 dark:text-slate-400"
                 >
                   Message
                 </label>
-                <span className="font-mono text-xs tabular-nums text-slate-400">
+                <span className="font-mono text-xs tabular-nums text-slate-400 dark:text-slate-500">
                   {body.length.toLocaleString()} / {BODY_MAX_LENGTH.toLocaleString()}
                 </span>
               </div>
@@ -514,7 +660,7 @@ export function ComposeModal({
                 onSelect={syncCursorPosition}
                 onBlur={syncCursorPosition}
                 placeholder="Write your message here... Use the emoji button below to insert emojis."
-                className="mt-1.5 block w-full resize-y min-h-[180px] rounded-xl border border-slate-300 px-3.5 py-3 text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50"
+                className="mt-1.5 block w-full resize-y min-h-[180px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-3 text-sm leading-relaxed text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50 dark:disabled:bg-slate-900"
               />
             </div>
           </div>
@@ -523,10 +669,11 @@ export function ComposeModal({
           {showEmojiPicker && (
             <div
               ref={pickerContainerRef}
-              className="absolute bottom-[74px] inset-x-3 sm:inset-x-auto sm:left-6 z-30 sm:w-[340px] rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden animate-dakbox-slide-up"
+              className="absolute bottom-[74px] inset-x-3 sm:inset-x-auto sm:left-6 z-30 sm:w-[340px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl overflow-hidden animate-dakbox-slide-up"
             >
               <EmojiPicker
                 onEmojiClick={handleEmojiClick}
+                theme={isDark ? Theme.DARK : Theme.LIGHT}
                 width="100%"
                 height={280}
                 lazyLoadEmojis
@@ -535,7 +682,7 @@ export function ComposeModal({
           )}
 
           {/* Modal Toolbar */}
-          <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 border-t border-slate-200 bg-slate-50 px-4 sm:px-6 py-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/70 px-4 sm:px-6 py-3.5 rounded-b-2xl">
             <div className="flex flex-wrap items-center gap-2">
               <button
                 ref={emojiToggleBtnRef}
@@ -546,8 +693,8 @@ export function ComposeModal({
                 aria-expanded={showEmojiPicker}
                 className={`min-h-[40px] inline-flex items-center gap-1.5 sm:gap-2 rounded-xl border px-3 sm:px-3.5 py-2 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
                   showEmojiPicker
-                    ? 'border-blue-200 bg-blue-50 text-blue-700'
-                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+                    ? 'border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300'
+                    : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white'
                 } disabled:opacity-50`}
               >
                 <Smile className="h-4 w-4 text-orange-500" />
@@ -557,15 +704,15 @@ export function ComposeModal({
               <div
                 className={`relative inline-flex min-h-[40px] items-center rounded-xl border transition-colors ${
                   destructDurationSeconds !== null
-                    ? 'border-amber-200 bg-amber-50/90 text-amber-900'
-                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                    ? 'border-amber-200 dark:border-amber-800/70 bg-amber-50/90 dark:bg-amber-950/50 text-amber-900 dark:text-amber-200'
+                    : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
                 }`}
               >
                 <Hourglass
                   className={`pointer-events-none ml-2.5 sm:ml-3 h-4 w-4 shrink-0 ${
                     destructDurationSeconds !== null
-                      ? 'text-amber-600'
-                      : 'text-slate-400'
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-slate-400 dark:text-slate-500'
                   }`}
                 />
                 <select
@@ -590,6 +737,7 @@ export function ComposeModal({
                     <option
                       key={option.label}
                       value={option.value === null ? '' : String(option.value)}
+                      className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
                     >
                       {option.label}
                     </option>
@@ -604,9 +752,10 @@ export function ComposeModal({
                 type="button"
                 onClick={handleDiscard}
                 disabled={sending}
-                className="min-h-[40px] rounded-xl border border-slate-200 bg-white px-3.5 sm:px-4 py-2 text-xs sm:text-sm font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap shrink-0"
+                className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 sm:px-4 py-2 text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
               >
-                Discard
+                <Trash2 className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500" />
+                <span>Discard</span>
               </button>
               <button
                 type="submit"

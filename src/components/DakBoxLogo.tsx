@@ -32,7 +32,7 @@ export function DakBoxLogo({ size = 'md' }: DakBoxLogoProps) {
       alt="DakBox mailbox icon"
       referrerPolicy="no-referrer"
       onError={() => setImgFailed(true)}
-      className={`${dimensions} shrink-0 object-contain bg-white border border-slate-200/80 p-0.5 shadow-sm`}
+      className={`${dimensions} shrink-0 object-contain bg-white dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 p-0.5 shadow-sm`}
     />
   );
 }

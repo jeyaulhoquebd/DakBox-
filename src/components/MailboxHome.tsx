@@ -14,7 +14,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import EmojiPicker, { EmojiClickData } from 'emoji-picker-react';
+import EmojiPicker, { EmojiClickData, Theme } from 'emoji-picker-react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -22,26 +22,31 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Columns2,
   Copy,
   Flame,
   Hourglass,
   Inbox,
   KeyRound,
+  LayoutList,
   Loader2,
   Lock,
   LockOpen,
   LogOut,
   Menu,
+  Moon,
   Pencil,
   Plus,
   RefreshCw,
   Reply,
+  RotateCcw,
   Search,
   Send,
   ShieldCheck,
   Smile,
   SmilePlus,
   Star,
+  Sun,
   Trash2,
   Undo2,
   X,
@@ -76,6 +81,7 @@ import { ComposeModal, SentEmailPayload } from './ComposeModal';
 import { AccountSecurityModal } from './AccountSecurityModal';
 import { DakBoxLogo } from './DakBoxLogo';
 import { RecoveryGmailOtpVerifier } from './RecoveryGmailOtpVerifier';
+import { useDakBoxTheme } from '../contexts/ThemeContext';
 
 interface MailboxHomeProps {
   firebaseUser: FirebaseUser;
@@ -209,6 +215,14 @@ export function MailboxHome({
   profileLoading,
   onProfileUpdated,
 }: MailboxHomeProps) {
+  const { isDark, toggleTheme } = useDakBoxTheme();
+  const [desktopSplitView, setDesktopSplitView] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('dakbox_split_view') !== 'false';
+    } catch {
+      return true;
+    }
+  });
   const [emails, setEmails] = useState<DakBoxEmail[]>([]);
   const [emailsLoading, setEmailsLoading] = useState(true);
   const [emailsError, setEmailsError] = useState<string | null>(null);
@@ -226,9 +240,14 @@ export function MailboxHome({
   const [savingName, setSavingName] = useState(false);
   const [nameError, setNameError] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
+  const [confirmEmptyTrashOpen, setConfirmEmptyTrashOpen] = useState(false);
+  const [emptyingTrash, setEmptyingTrash] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [fatalError, setFatalError] = useState<Error | null>(null);
+  const desktopSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const mobileSearchInputRef = useRef<HTMLInputElement | null>(null);
 
   // Private user profile state (aliases, Secret Vault PIN, recovery settings)
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
@@ -319,6 +338,14 @@ export function MailboxHome({
   // Unsend confirmation state
   const [unsendTarget, setUnsendTarget] = useState<DakBoxEmail | null>(null);
   const [unsendingId, setUnsendingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('dakbox_split_view', String(desktopSplitView));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [desktopSplitView]);
 
   useEffect(() => {
     if (!toastMessage) return;
@@ -575,6 +602,12 @@ export function MailboxHome({
               data.folder === 'vault'
                 ? data.folder
                 : 'inbox',
+            previousFolder:
+              data.previousFolder === 'inbox' ||
+              data.previousFolder === 'sent' ||
+              data.previousFolder === 'vault'
+                ? data.previousFolder
+                : null,
             isRead: Boolean(data.isRead),
             isStarred: Boolean(data.isStarred),
             type: data.type === 'user_mail' ? 'user_mail' : undefined,
@@ -738,11 +771,138 @@ export function MailboxHome({
     [emails]
   );
 
+  const trashEmailCount = useMemo(
+    () => emails.filter((item) => item.folder === 'trash').length,
+    [emails]
+  );
+
+  useEffect(() => {
+    if (userProfileLoading || !isRecoveryGmailVerified) {
+      document.title = 'DakBox';
+      return () => {
+        document.title = 'DakBox';
+      };
+    }
+
+    const tabFolderTitle =
+      activeFolder === 'inbox'
+        ? 'Inbox'
+        : activeFolder === 'starred'
+          ? 'Starred'
+          : activeFolder === 'sent'
+            ? 'Sent'
+            : activeFolder === 'vault'
+              ? 'Secret Vault'
+              : 'Trash';
+
+    document.title =
+      unreadInboxCount > 0
+        ? `(${unreadInboxCount}) DakBox - ${tabFolderTitle}`
+        : 'DakBox';
+
+    return () => {
+      document.title = 'DakBox';
+    };
+  }, [unreadInboxCount, activeFolder, isRecoveryGmailVerified, userProfileLoading]);
+
+  useEffect(() => {
+    if (userProfileLoading || !isRecoveryGmailVerified) return;
+
+    const handleGlobalShortcut = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTypingTarget = Boolean(
+        target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable)
+      );
+
+      const hasBlockingModal =
+        composeOpen ||
+        securityModalOpen ||
+        aliasesModalOpen ||
+        Boolean(vaultModalMode) ||
+        Boolean(editingEmail) ||
+        Boolean(unsendTarget) ||
+        confirmEmptyTrashOpen;
+
+      if (e.key === 'Escape') {
+        if (hasBlockingModal) return;
+        if (showReactionEmojiPicker) {
+          setShowReactionEmojiPicker(false);
+          return;
+        }
+        if (showReplyEmojiPicker) {
+          setShowReplyEmojiPicker(false);
+          return;
+        }
+        if (userMenuOpen) {
+          setUserMenuOpen(false);
+          return;
+        }
+        if (mobileSidebarOpen) {
+          setMobileSidebarOpen(false);
+          return;
+        }
+        if (replyOpen) {
+          setReplyOpen(false);
+          return;
+        }
+        if (selectedEmailIdRef.current) {
+          setSelectedEmailId(null);
+        }
+        return;
+      }
+
+      if (isTypingTarget || hasBlockingModal) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.key === 'c' || e.key === 'C') {
+        e.preventDefault();
+        setMobileSidebarOpen(false);
+        setComposeOpen(true);
+      } else if (e.key === '/') {
+        e.preventDefault();
+        const desktopEl = desktopSearchInputRef.current;
+        if (desktopEl && desktopEl.offsetParent !== null) {
+          desktopEl.focus();
+          desktopEl.select();
+        } else {
+          mobileSearchInputRef.current?.focus();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleGlobalShortcut);
+    return () => window.removeEventListener('keydown', handleGlobalShortcut);
+  }, [
+    userProfileLoading,
+    isRecoveryGmailVerified,
+    composeOpen,
+    securityModalOpen,
+    aliasesModalOpen,
+    vaultModalMode,
+    editingEmail,
+    unsendTarget,
+    confirmEmptyTrashOpen,
+    showReactionEmojiPicker,
+    showReplyEmojiPicker,
+    userMenuOpen,
+    mobileSidebarOpen,
+    replyOpen,
+  ]);
+
   const visibleEmails = useMemo(() => {
     const queryLower = searchQuery.trim().toLowerCase();
 
     return emails
       .filter((item) => {
+        if (item.folder === 'trash') {
+          return activeFolder === 'trash';
+        }
+        if (activeFolder === 'trash') return false;
+
         if (item.folder === 'vault') {
           if (!vaultUnlocked) return false;
           if (activeFolder === 'vault') return true;
@@ -1547,15 +1707,138 @@ export function MailboxHome({
     }
   };
 
-  const handleDeleteEmail = async (emailId: string) => {
+  const handleMoveToTrash = async (
+    e: React.MouseEvent | null,
+    emailItem: DakBoxEmail
+  ) => {
+    if (e) e.stopPropagation();
+    if (deletingId === emailItem.id || emailItem.folder === 'trash') return;
+    setDeletingId(emailItem.id);
+
+    const prevFolder: 'inbox' | 'sent' | 'vault' =
+      emailItem.folder === 'sent' || emailItem.folder === 'vault'
+        ? emailItem.folder
+        : 'inbox';
+
+    setEmails((prev) =>
+      prev.map((item) =>
+        item.id === emailItem.id
+          ? { ...item, folder: 'trash', previousFolder: prevFolder }
+          : item
+      )
+    );
+    if (selectedEmailId === emailItem.id) {
+      setSelectedEmailId(null);
+    }
+
+    const emailPath = `emails/${emailItem.id}`;
+    try {
+      await updateDoc(doc(db, 'emails', emailItem.id), {
+        folder: 'trash',
+        previousFolder: prevFolder,
+        updatedAt: serverTimestamp(),
+      });
+      setToastMessage('Moved to Trash 🗑️');
+    } catch (error) {
+      setEmails((prev) =>
+        prev.map((item) =>
+          item.id === emailItem.id
+            ? { ...item, folder: prevFolder, previousFolder: emailItem.previousFolder ?? null }
+            : item
+        )
+      );
+      if (isPermissionError(error)) {
+        try {
+          handleFirestoreError(error, OperationType.UPDATE, emailPath);
+        } catch (wrapped) {
+          setFatalError(wrapped as Error);
+          return;
+        }
+      }
+      setToastMessage('Could not move message to Trash. Please try again.');
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const handleRestoreFromTrash = async (
+    e: React.MouseEvent | null,
+    emailItem: DakBoxEmail
+  ) => {
+    if (e) e.stopPropagation();
+    if (restoringId === emailItem.id) return;
+    setRestoringId(emailItem.id);
+
+    const targetFolder: 'inbox' | 'sent' | 'vault' =
+      emailItem.previousFolder === 'sent' ||
+      emailItem.previousFolder === 'vault' ||
+      emailItem.previousFolder === 'inbox'
+        ? emailItem.previousFolder
+        : 'inbox';
+
+    setEmails((prev) =>
+      prev.map((item) =>
+        item.id === emailItem.id
+          ? { ...item, folder: targetFolder, previousFolder: null }
+          : item
+      )
+    );
+    if (selectedEmailId === emailItem.id) {
+      setSelectedEmailId(null);
+    }
+
+    const emailPath = `emails/${emailItem.id}`;
+    try {
+      await updateDoc(doc(db, 'emails', emailItem.id), {
+        folder: targetFolder,
+        previousFolder: null,
+        updatedAt: serverTimestamp(),
+      });
+      setToastMessage(
+        targetFolder === 'vault'
+          ? 'Restored to Secret Vault 🔐'
+          : targetFolder === 'sent'
+            ? 'Restored to Sent'
+            : 'Restored to Inbox'
+      );
+    } catch (error) {
+      setEmails((prev) =>
+        prev.map((item) =>
+          item.id === emailItem.id
+            ? { ...item, folder: 'trash', previousFolder: emailItem.previousFolder ?? null }
+            : item
+        )
+      );
+      if (isPermissionError(error)) {
+        try {
+          handleFirestoreError(error, OperationType.UPDATE, emailPath);
+        } catch (wrapped) {
+          setFatalError(wrapped as Error);
+          return;
+        }
+      }
+      setToastMessage('Could not restore message. Please try again.');
+    } finally {
+      setRestoringId(null);
+    }
+  };
+
+  const handleDeleteForever = async (
+    e: React.MouseEvent | null,
+    emailId: string
+  ) => {
+    if (e) e.stopPropagation();
     if (deletingId === emailId) return;
     setDeletingId(emailId);
 
     const emailPath = `emails/${emailId}`;
     try {
       await deleteDoc(doc(db, 'emails', emailId));
-      setSelectedEmailId(null);
-      setToastMessage('Message deleted.');
+      setEmails((prev) => prev.filter((item) => item.id !== emailId));
+      if (selectedEmailId === emailId) {
+        setSelectedEmailId(null);
+      }
+      setToastMessage('Message permanently deleted.');
     } catch (error) {
       if (isPermissionError(error)) {
         try {
@@ -1565,8 +1848,49 @@ export function MailboxHome({
           return;
         }
       }
+      setToastMessage('Could not delete message. Please try again.');
     } finally {
       setDeletingId(null);
+    }
+  };
+
+  const handleEmptyTrash = async () => {
+    if (emptyingTrash) return;
+    const trashItems = emails.filter((item) => item.folder === 'trash');
+    if (trashItems.length === 0) {
+      setConfirmEmptyTrashOpen(false);
+      return;
+    }
+
+    setEmptyingTrash(true);
+    try {
+      for (let i = 0; i < trashItems.length; i += 450) {
+        const chunk = trashItems.slice(i, i + 450);
+        const batch = writeBatch(db);
+        for (const item of chunk) {
+          batch.delete(doc(db, 'emails', item.id));
+        }
+        await batch.commit();
+      }
+      const trashIdSet = new Set(trashItems.map((item) => item.id));
+      setEmails((prev) => prev.filter((item) => !trashIdSet.has(item.id)));
+      if (selectedEmailId && trashIdSet.has(selectedEmailId)) {
+        setSelectedEmailId(null);
+      }
+      setConfirmEmptyTrashOpen(false);
+      setToastMessage('Trash emptied.');
+    } catch (error) {
+      if (isPermissionError(error)) {
+        try {
+          handleFirestoreError(error, OperationType.DELETE, 'emails');
+        } catch (wrapped) {
+          setFatalError(wrapped as Error);
+          return;
+        }
+      }
+      setToastMessage('Could not empty Trash right now. Please try again.');
+    } finally {
+      setEmptyingTrash(false);
     }
   };
 
@@ -1964,7 +2288,9 @@ export function MailboxHome({
         ? 'Starred'
         : activeFolder === 'vault'
           ? 'Secret Vault 🔐'
-          : 'Sent';
+          : activeFolder === 'trash'
+            ? 'Trash 🗑️'
+            : 'Sent';
 
   if (userProfileLoading) {
     return (
