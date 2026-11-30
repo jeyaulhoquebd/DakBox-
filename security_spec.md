@@ -10,7 +10,7 @@
 2. **Private User Profile Isolation (`users/{uid}`)**:
    - `get`, `create`, and `update` are permitted ONLY when `request.auth != null && request.auth.uid == uid`, enforcing strict owner-only isolation for `firstName`, `lastName`, `dob`, `gender`, `aliases`, and `vaultPin`.
    - Collection `list` is strictly denied (`allow list: if false;`).
-   - `create` and `update` validate field types, lengths, `dob` format (`YYYY-MM-DD`), `gender` enum, bounded `aliases` array (<= 50 valid `@dakbox.com` strings), `vaultPin` bounds, and `uid`/`email`/`createdAt` immutability.
+   - `create` and `update` require core identity fields (`uid`, `email`, `displayName`) and validate optional field types, lengths, `dob` format (`YYYY-MM-DD`), `gender` length, bounded `aliases` array (<= 50 valid `@dakbox.com` strings), `vaultPin` bounds, `updatedAt == request.time`, and `uid`/`email`/`createdAt` immutability.
 3. **2-Document Email Ownership (`emails/{emailId}`)**:
    - Each email creates two independent copies: one for the sender (`folder: 'sent'`, `ownerUid: senderUid`) and one for the recipient (`folder: 'inbox'`, `ownerUid: recipientUid`), cross-referenced via `linkedDocId`. Owners may also move their copies into `folder: 'vault'` or back to `'inbox'`.
    - `get` and `list` are permitted ONLY when `request.auth != null && resource.data.ownerUid == request.auth.uid`.

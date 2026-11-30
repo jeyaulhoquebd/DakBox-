@@ -54,12 +54,7 @@ service cloud.firestore {
       return data.keys().hasAll([
           'uid',
           'email',
-          'firstName',
-          'lastName',
-          'displayName',
-          'dob',
-          'gender',
-          'createdAt'
+          'displayName'
         ])
         && data.keys().hasOnly([
           'uid',
@@ -70,6 +65,7 @@ service cloud.firestore {
           'dob',
           'gender',
           'createdAt',
+          'updatedAt',
           'aliases',
           'vaultPin'
         ])
@@ -80,21 +76,17 @@ service cloud.firestore {
         && data.uid == uidParam
         && isValidDakBoxEmail(data.email)
         && data.email == request.auth.token.email
-        && data.firstName is string
-        && data.firstName.size() >= 1
-        && data.firstName.size() <= 40
-        && data.lastName is string
-        && data.lastName.size() <= 40
+        && (!('firstName' in data) || (data.firstName is string && data.firstName.size() >= 1 && data.firstName.size() <= 40))
+        && (!('lastName' in data) || (data.lastName is string && data.lastName.size() <= 40))
         && data.displayName is string
         && data.displayName.size() >= 1
         && data.displayName.size() <= 80
-        && data.dob is string
-        && data.dob.size() == 10
-        && data.dob.matches('^\\d{4}-\\d{2}-\\d{2}$')
-        && data.gender in ['Male (পুরুষ)', 'Female (মহিলা)', 'Hijra (হিজড়া)']
+        && (!('dob' in data) || (data.dob is string && data.dob.size() == 10 && data.dob.matches('^\\d{4}-\\d{2}-\\d{2}$')))
+        && (!('gender' in data) || (data.gender is string && data.gender.size() >= 1 && data.gender.size() <= 40))
         && (!('aliases' in data) || (data.aliases is list && data.aliases.size() <= 50 && (data.aliases.size() == 0 || isValidDakBoxEmail(data.aliases[0]))))
         && (!('vaultPin' in data) || (data.vaultPin is string && data.vaultPin.size() >= 4 && data.vaultPin.size() <= 128))
-        && data.createdAt is timestamp;
+        && (!('createdAt' in data) || data.createdAt is timestamp)
+        && (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
     function isValidEmailMessage(data) {
@@ -200,6 +192,7 @@ service cloud.firestore {
         && isValidId(uid)
         && request.auth.uid == uid
         && isValidUserProfile(incoming(), uid)
+        && ('createdAt' in incoming())
         && incoming().createdAt == request.time;
 
       allow update: if isSignedIn()
@@ -210,7 +203,8 @@ service cloud.firestore {
         && existing().uid == request.auth.uid
         && incoming().uid == existing().uid
         && incoming().email == existing().email
-        && incoming().createdAt == existing().createdAt
+        && (!('createdAt' in existing()) || ('createdAt' in incoming() && incoming().createdAt == existing().createdAt))
+        && (!('updatedAt' in incoming()) || incoming().updatedAt == request.time)
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'firstName',
           'lastName',
@@ -218,7 +212,8 @@ service cloud.firestore {
           'dob',
           'gender',
           'aliases',
-          'vaultPin'
+          'vaultPin',
+          'updatedAt'
         ]);
 
       allow delete: if isSignedIn() && isValidId(uid) && request.auth.uid == uid;

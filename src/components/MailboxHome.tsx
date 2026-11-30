@@ -826,7 +826,9 @@ export function MailboxHome({
     }
 
     const nextAliases = [...userAliases, aliasEmail];
+    const userRef = doc(db, 'users', firebaseUser.uid);
     try {
+      const userSnap = await getDoc(userRef);
       const batch = writeBatch(db);
       batch.set(doc(db, 'user_directory', aliasEmail), {
         uid: firebaseUser.uid,
@@ -835,9 +837,22 @@ export function MailboxHome({
         isAlias: true,
         createdAt: serverTimestamp(),
       });
-      batch.update(doc(db, 'users', firebaseUser.uid), {
-        aliases: nextAliases,
-      });
+      if (userSnap.exists()) {
+        batch.update(userRef, {
+          aliases: nextAliases,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(userRef, {
+          uid: firebaseUser.uid,
+          email: emailAddress,
+          displayName: (effectiveDisplayName || emailAddress)
+            .trim()
+            .slice(0, DISPLAY_NAME_MAX_LENGTH),
+          aliases: nextAliases,
+          createdAt: serverTimestamp(),
+        });
+      }
       await batch.commit();
       setAliasPrefixInput('');
       setToastMessage(`Burner alias ${aliasEmail} is active! 🎭`);
@@ -867,16 +882,33 @@ export function MailboxHome({
 
     const nextAliases = userAliases.filter((item) => item !== aliasEmail);
     const directoryPath = `user_directory/${aliasEmail}`;
+    const userRef = doc(db, 'users', firebaseUser.uid);
 
     try {
-      const dirSnap = await getDoc(doc(db, 'user_directory', aliasEmail));
+      const [dirSnap, userSnap] = await Promise.all([
+        getDoc(doc(db, 'user_directory', aliasEmail)),
+        getDoc(userRef),
+      ]);
       const batch = writeBatch(db);
       if (dirSnap.exists()) {
         batch.delete(doc(db, 'user_directory', aliasEmail));
       }
-      batch.update(doc(db, 'users', firebaseUser.uid), {
-        aliases: nextAliases,
-      });
+      if (userSnap.exists()) {
+        batch.update(userRef, {
+          aliases: nextAliases,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(userRef, {
+          uid: firebaseUser.uid,
+          email: emailAddress,
+          displayName: (effectiveDisplayName || emailAddress)
+            .trim()
+            .slice(0, DISPLAY_NAME_MAX_LENGTH),
+          aliases: nextAliases,
+          createdAt: serverTimestamp(),
+        });
+      }
       await batch.commit();
       setToastMessage(`Alias ${aliasEmail} burned! 🔥`);
     } catch (error) {
@@ -925,11 +957,28 @@ export function MailboxHome({
 
       setVaultPinSaving(true);
       const userDocPath = `users/${firebaseUser.uid}`;
+      const userRef = doc(db, 'users', firebaseUser.uid);
+      let isUpdateOp = true;
       try {
         const hashed = await hashVaultPin(firebaseUser.uid, cleanPin);
-        await updateDoc(doc(db, 'users', firebaseUser.uid), {
-          vaultPin: hashed,
-        });
+        const userSnap = await getDoc(userRef);
+        isUpdateOp = userSnap.exists();
+        if (isUpdateOp) {
+          await updateDoc(userRef, {
+            vaultPin: hashed,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await setDoc(userRef, {
+            uid: firebaseUser.uid,
+            email: emailAddress,
+            displayName: (effectiveDisplayName || emailAddress)
+              .trim()
+              .slice(0, DISPLAY_NAME_MAX_LENGTH),
+            vaultPin: hashed,
+            createdAt: serverTimestamp(),
+          });
+        }
         setVaultUnlocked(true);
         setVaultModalMode(null);
         setVaultPinInput('');
@@ -940,7 +989,11 @@ export function MailboxHome({
       } catch (error) {
         if (isPermissionError(error)) {
           try {
-            handleFirestoreError(error, OperationType.UPDATE, userDocPath);
+            handleFirestoreError(
+              error,
+              isUpdateOp ? OperationType.UPDATE : OperationType.CREATE,
+              userDocPath
+            );
           } catch (wrapped) {
             setFatalError(wrapped as Error);
             return;

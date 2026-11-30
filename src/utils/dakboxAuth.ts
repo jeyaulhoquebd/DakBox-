@@ -45,14 +45,15 @@ export interface UserDirectoryEntry {
 export interface UserProfile {
   uid: string;
   email: string;
-  firstName: string;
-  lastName: string;
+  firstName?: string;
+  lastName?: string;
   displayName: string;
-  dob: string;
-  gender: GenderOption;
+  dob?: string;
+  gender?: GenderOption;
   aliases?: string[];
   vaultPin?: string;
   createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
 }
 
 export function normalizeUsernameInput(raw: string): string {

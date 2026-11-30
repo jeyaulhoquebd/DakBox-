@@ -100,16 +100,17 @@
           "type": "string",
           "format": "date-time",
           "description": "Server timestamp when the account was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile, aliases, or Vault PIN was last updated."
         }
       },
       "required": [
         "uid",
         "email",
-        "firstName",
-        "lastName",
         "displayName",
-        "dob",
-        "gender",
         "createdAt"
       ]
     },
