@@ -20,6 +20,13 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
     function isValidDakBoxEmail(email) {
       return email is string
         && email.size() >= 12
@@ -42,36 +49,119 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
-    match /user_directory/{emailId} {
-      // PII Isolation: Only the owner can read their own profile; never allow listing
-      allow get: if isSignedIn()
-        && isValidDakBoxEmail(emailId)
-        && (resource == null
-          ? request.auth.token.email == emailId
-          : existing().uid == request.auth.uid);
+    function isValidEmailMessage(data) {
+      return data.keys().hasAll(['ownerUid', 'senderUid', 'subject', 'body'])
+        && data.keys().hasOnly([
+          'ownerUid',
+          'senderUid',
+          'senderEmail',
+          'senderName',
+          'recipientUid',
+          'recipientEmail',
+          'recipientName',
+          'subject',
+          'body',
+          'folder',
+          'isRead',
+          'isStarred',
+          'type',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerUid is string
+        && data.ownerUid.size() >= 1
+        && data.ownerUid.size() <= 128
+        && data.senderUid is string
+        && data.senderUid.size() >= 1
+        && data.senderUid.size() <= 128
+        && data.subject is string
+        && data.subject.size() <= 200
+        && data.body is string
+        && data.body.size() >= 1
+        && data.body.size() <= 10000
+        && (!('senderEmail' in data) || isValidDakBoxEmail(data.senderEmail))
+        && (!('senderName' in data) || (data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 80))
+        && (!('recipientUid' in data) || (data.recipientUid is string && data.recipientUid.size() >= 1 && data.recipientUid.size() <= 128))
+        && (!('recipientEmail' in data) || isValidDakBoxEmail(data.recipientEmail))
+        && (!('recipientName' in data) || (data.recipientName is string && data.recipientName.size() >= 1 && data.recipientName.size() <= 80))
+        && (!('folder' in data) || (data.folder in ['inbox', 'sent', 'trash']))
+        && (!('isRead' in data) || data.isRead is bool)
+        && (!('isStarred' in data) || data.isStarred is bool)
+        && (!('type' in data) || (data.type is string && data.type == 'user_mail'))
+        && (!('createdAt' in data) || data.createdAt is timestamp)
+        && (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
 
+    match /user_directory/{email} {
+      // Allow single-document lookup by authenticated users to verify recipient existence
+      allow get: if isSignedIn() && isValidDakBoxEmail(email);
+
+      // Deny listing to prevent scraping the user directory
       allow list: if false;
 
-      // Create: Authenticated user registering their own @dakbox.com email
+      // Allow authenticated users to create their own directory record
       allow create: if isSignedIn()
-        && isValidDakBoxEmail(emailId)
-        && request.auth.token.email == emailId
-        && isValidUserDirectoryEntry(incoming(), emailId)
+        && isValidDakBoxEmail(email)
+        && request.auth.token.email == email
+        && isValidUserDirectoryEntry(incoming(), email)
         && incoming().createdAt == request.time;
 
-      // Update: Owner can only update displayName; uid, email, and createdAt are immutable
+      // Allow owner to update only their displayName; uid, email, and createdAt are immutable
       allow update: if isSignedIn()
-        && isValidDakBoxEmail(emailId)
+        && isValidDakBoxEmail(email)
         && resource != null
-        && isValidUserDirectoryEntry(incoming(), emailId)
+        && isValidUserDirectoryEntry(incoming(), email)
         && existing().uid == request.auth.uid
         && incoming().uid == existing().uid
         && incoming().email == existing().email
         && incoming().createdAt == existing().createdAt
         && incoming().diff(existing()).affectedKeys().hasOnly(['displayName']);
 
-      // Delete: Users cannot delete directory entries directly
       allow delete: if false;
+    }
+
+    match /emails/{emailId} {
+      // 2-document pattern: each copy is readable only by its ownerUid
+      allow get: if isSignedIn()
+        && isValidId(emailId)
+        && resource != null
+        && existing().ownerUid == request.auth.uid;
+
+      allow list: if isSignedIn()
+        && resource.data.ownerUid == request.auth.uid;
+
+      // Allow create only if senderUid matches caller, payload is valid, and recipient exists if specified
+      allow create: if isSignedIn()
+        && isValidId(emailId)
+        && isValidEmailMessage(incoming())
+        && incoming().senderUid == request.auth.uid
+        && (!('createdAt' in incoming()) || incoming().createdAt == request.time)
+        && (!('senderEmail' in incoming()) || incoming().senderEmail == request.auth.token.email)
+        && (!('recipientEmail' in incoming()) || (
+          exists(/databases/$(database)/documents/user_directory/$(incoming().recipientEmail))
+          && (incoming().ownerUid == request.auth.uid
+            || get(/databases/$(database)/documents/user_directory/$(incoming().recipientEmail)).data.uid == incoming().ownerUid)
+        ));
+
+      // Allow owner to update only read/star/folder state; message content & ownership remain immutable
+      allow update: if isSignedIn()
+        && isValidId(emailId)
+        && resource != null
+        && isValidEmailMessage(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().senderUid == existing().senderUid
+        && incoming().subject == existing().subject
+        && incoming().body == existing().body
+        && (!('createdAt' in existing()) || ('createdAt' in incoming() && incoming().createdAt == existing().createdAt))
+        && (!('updatedAt' in incoming()) || incoming().updatedAt == request.time)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'isStarred', 'folder', 'updatedAt']);
+
+      // Allow owner to permanently delete their own copy
+      allow delete: if isSignedIn()
+        && isValidId(emailId)
+        && resource != null
+        && existing().ownerUid == request.auth.uid;
     }
   }
 }

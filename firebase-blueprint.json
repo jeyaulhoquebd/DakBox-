@@ -32,14 +32,114 @@
         }
       },
       "required": ["uid", "email", "displayName", "createdAt"]
+    },
+    "EmailMessage": {
+      "title": "EmailMessage",
+      "description": "Closed-loop DakBox email copy using the 2-document pattern (sender's sent copy and recipient's inbox copy).",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the mailbox owner who owns this document copy.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "senderUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user who sent the email.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "senderEmail": {
+          "type": "string",
+          "format": "email",
+          "description": "Sender's @dakbox.com email address.",
+          "minLength": 12,
+          "maxLength": 128,
+          "pattern": "^[a-z0-9._-]+@dakbox\\.com$"
+        },
+        "senderName": {
+          "type": "string",
+          "description": "Sender's display name.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "recipientUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the recipient.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "recipientEmail": {
+          "type": "string",
+          "format": "email",
+          "description": "Recipient's @dakbox.com email address.",
+          "minLength": 12,
+          "maxLength": 128,
+          "pattern": "^[a-z0-9._-]+@dakbox\\.com$"
+        },
+        "recipientName": {
+          "type": "string",
+          "description": "Recipient's display name.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "subject": {
+          "type": "string",
+          "description": "Email subject line (text and emoji).",
+          "minLength": 0,
+          "maxLength": 200
+        },
+        "body": {
+          "type": "string",
+          "description": "Email body content (text and emoji only).",
+          "minLength": 1,
+          "maxLength": 10000
+        },
+        "folder": {
+          "type": "string",
+          "description": "Mailbox folder for this document copy.",
+          "enum": ["inbox", "sent", "trash"]
+        },
+        "isRead": {
+          "type": "boolean",
+          "description": "Whether the owner has read this message."
+        },
+        "isStarred": {
+          "type": "boolean",
+          "description": "Whether the owner starred this message."
+        },
+        "type": {
+          "type": "string",
+          "description": "Message classification for closed-loop DakBox mail.",
+          "enum": ["user_mail"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the email was sent."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the email metadata was last updated."
+        }
+      },
+      "required": ["ownerUid", "senderUid", "subject", "body"]
     }
   },
   "firestore": {
-    "/user_directory/{emailId}": {
+    "/user_directory/{email}": {
       "schema": {
         "$ref": "#/entities/UserDirectoryEntry"
       },
       "description": "Closed-loop DakBox user directory keyed by the user's full @dakbox.com email address."
+    },
+    "/emails/{emailId}": {
+      "schema": {
+        "$ref": "#/entities/EmailMessage"
+      },
+      "description": "Email copies stored with the 2-document pattern; each copy is owned and readable/updatable/deletable only by ownerUid."
     }
   }
 }
