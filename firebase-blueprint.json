@@ -92,9 +92,40 @@
         },
         "vaultPin": {
           "type": "string",
-          "description": "Hashed 4-digit Secret Vault PIN.",
+          "description": "Legacy Secret Vault PIN field (migrated to vaultPinHash on unlock).",
           "minLength": 4,
           "maxLength": 128
+        },
+        "vaultPinHash": {
+          "type": "string",
+          "description": "SHA-256 hex digest of the user's 4-digit Secret Vault PIN.",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "recoveryGmail": {
+          "type": "string",
+          "format": "email",
+          "description": "External recovery email address (e.g., example@gmail.com) used strictly for account recovery.",
+          "minLength": 5,
+          "maxLength": 254,
+          "pattern": "^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$"
+        },
+        "recoveryGmailVerified": {
+          "type": "boolean",
+          "description": "Whether the user has verified ownership of their recoveryGmail address via 6-digit OTP."
+        },
+        "recoveryGmailVerifiedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when recoveryGmail was last verified via OTP."
+        },
+        "recoveryKeyHash": {
+          "type": "string",
+          "description": "SHA-256 hex digest of the user's 16-character ProtonMail-style backup recovery key.",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
         },
         "createdAt": {
           "type": "string",
@@ -253,6 +284,52 @@
         }
       },
       "required": ["ownerUid", "senderUid", "subject", "body"]
+    },
+    "PasswordResetRequest": {
+      "title": "PasswordResetRequest",
+      "description": "Write-only client fallback request for password recovery verification via Backup Recovery Key hash or Recovery Gmail.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Target DakBox @dakbox.com email address.",
+          "minLength": 12,
+          "maxLength": 128,
+          "pattern": "^[a-z0-9._-]+@dakbox\\.com$"
+        },
+        "method": {
+          "type": "string",
+          "description": "Recovery verification method used.",
+          "enum": ["recovery_key", "recovery_gmail"]
+        },
+        "recoveryKeyHashAttempt": {
+          "type": "string",
+          "description": "SHA-256 hex digest of the submitted Backup Recovery Key (Method 1 only).",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "recoveryGmailAttempt": {
+          "type": "string",
+          "format": "email",
+          "description": "Submitted Recovery Gmail address (Method 2 only).",
+          "minLength": 5,
+          "maxLength": 254,
+          "pattern": "^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$"
+        },
+        "status": {
+          "type": "string",
+          "description": "Initial request status.",
+          "enum": ["pending"]
+        },
+        "requestedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the recovery request was submitted."
+        }
+      },
+      "required": ["email", "method", "status", "requestedAt"]
     }
   },
   "firestore": {
@@ -273,6 +350,12 @@
         "$ref": "#/entities/EmailMessage"
       },
       "description": "Email copies stored with the 2-document pattern; each copy is owned and readable/updatable/deletable only by ownerUid."
+    },
+    "/password_reset_requests/{requestId}": {
+      "schema": {
+        "$ref": "#/entities/PasswordResetRequest"
+      },
+      "description": "Write-only password reset verification requests submitted by unauthenticated users; client read/update/delete strictly denied."
     }
   }
 }

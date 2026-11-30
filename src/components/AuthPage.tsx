@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
+  signOut,
   updateProfile,
 } from 'firebase/auth';
 import {
@@ -16,8 +17,11 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
+  Copy,
+  Download,
   Eye,
   EyeOff,
+  KeyRound,
   Loader2,
   Lock,
   MailCheck,
@@ -31,22 +35,30 @@ import {
 } from 'lucide-react';
 import { auth, db } from '../firebase.js';
 import {
+  BRUTE_FORCE_COOLDOWN_MS,
+  BRUTE_FORCE_MAX_ATTEMPTS,
   buildDakBoxEmail,
   buildFullDisplayName,
   DAKBOX_DOMAIN,
-  evaluatePasswordStrength,
+  downloadRecoveryBackupFile,
   FIRST_NAME_MAX_LENGTH,
   GENDER_OPTIONS,
   GenderOption,
+  generateBackupRecoveryKey,
   generateUsernameCandidates,
+  hashRecoveryKey,
+  isStrongPasswordValid,
   LAST_NAME_MAX_LENGTH,
   mapFirebaseAuthError,
   MONTH_OPTIONS,
+  normalizeRecoveryGmail,
   normalizeUsernameInput,
   validateDobAndAge,
   validateFirstName,
   validateGender,
   validateLastName,
+  validateRecoveryGmail,
+  validateStrongPassword,
   validateUsername,
 } from '../utils/dakboxAuth';
 import {
@@ -55,6 +67,9 @@ import {
   OperationType,
 } from '../utils/firestoreErrors';
 import { DakBoxLogo } from './DakBoxLogo';
+import { PasswordRecoveryView } from './PasswordRecoveryView';
+import { PasswordRequirementsChecklist } from './PasswordRequirementsChecklist';
+import { RecoveryGmailOtpVerifier } from './RecoveryGmailOtpVerifier';
 
 type AuthMode = 'login' | 'register';
 type RegisterStep = 1 | 2 | 3 | 4;
@@ -62,6 +77,8 @@ type AddressSelection = 'suggestion0' | 'suggestion1' | 'custom';
 type AvailabilityStatus = 'idle' | 'checking' | 'available' | 'taken' | 'invalid' | 'error';
 
 interface AuthPageProps {
+  onRegistrationStart?: () => void;
+  onRegistrationCancel?: () => void;
   onRegistered?: () => void;
 }
 
@@ -83,8 +100,8 @@ const STEP_META: Record<RegisterStep, { label: string; title: string; subtitle: 
   },
   4: {
     label: 'Password',
-    title: 'Create a strong password',
-    subtitle: 'Create a strong password with a mix of letters, numbers, and symbols',
+    title: 'Secure your account',
+    subtitle: 'Create a strong password and add a Recovery Gmail for account recovery',
   },
 };
 
@@ -95,35 +112,49 @@ const FEATURE_HIGHLIGHTS = [
       'Express nuance instantly inside conversations with built-in emoji support and clutter-free text threads.',
     icon: Smile,
     iconBg: 'bg-amber-50 text-amber-600 border-amber-200/80',
-    spanClass: 'md:col-span-7',
   },
   {
-    title: 'Unsend Anytime',
+    title: 'Unsend & Edit Anytime',
     description:
-      'Clean up mistakes fast and maintain full control over every message in your sent and inbox folders.',
+      'Fix typos or retract messages cleanly from both your Sent folder and the recipient inbox.',
     icon: Undo2,
     iconBg: 'bg-blue-50 text-blue-600 border-blue-200/80',
-    spanClass: 'md:col-span-5',
   },
   {
     title: 'Self-Destructing Mail',
     description:
-      'Zero permanent clutter—delete sensitive threads cleanly from your mailbox whenever a conversation wraps.',
+      'Arm disappearing timers so sensitive messages vanish automatically once read by the recipient.',
     icon: Timer,
     iconBg: 'bg-rose-50 text-rose-600 border-rose-200/80',
-    spanClass: 'md:col-span-5',
+  },
+  {
+    title: 'Burner Aliases',
+    description:
+      'Generate disposable anonymous @dakbox.com handles and burn them anytime without exposing your address.',
+    icon: User,
+    iconBg: 'bg-violet-50 text-violet-600 border-violet-200/80',
   },
   {
     title: 'Secret Vault',
     description:
-      'Every mailbox copy and personal profile is isolated by strict owner-only Firestore rules—never indexed or shared.',
+      'Protect sensitive threads behind a hashed 4-digit PIN with auto-lock when switching folders.',
     icon: Lock,
     iconBg: 'bg-emerald-50 text-emerald-600 border-emerald-200/80',
-    spanClass: 'md:col-span-7',
+  },
+  {
+    title: 'Recovery Key & Gmail OTP',
+    description:
+      'Back up your account with a 16-character SHA-256 Recovery Key and verified Recovery Gmail.',
+    icon: KeyRound,
+    iconBg: 'bg-cyan-50 text-cyan-700 border-cyan-200/80',
   },
 ] as const;
 
-export function AuthPage({ onRegistered }: AuthPageProps) {
+export function AuthPage({
+  onRegistrationStart,
+  onRegistrationCancel,
+  onRegistered,
+}: AuthPageProps) {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [mode, setMode] = useState<AuthMode>('register');
 
@@ -131,6 +162,10 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
   const [loginUsername, setLoginUsername] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [showLoginPassword, setShowLoginPassword] = useState(false);
+  const [recoveryViewOpen, setRecoveryViewOpen] = useState(false);
+  const [loginFailedAttempts, setLoginFailedAttempts] = useState(0);
+  const [loginLockoutUntil, setLoginLockoutUntil] = useState<number | null>(null);
+  const [loginNowMs, setLoginNowMs] = useState<number>(() => Date.now());
 
   // Registration Wizard state
   const [step, setStep] = useState<RegisterStep>(1);
@@ -159,10 +194,25 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
   );
   const [checkingStep3Next, setCheckingStep3Next] = useState(false);
 
-  // Step 4: Password
+  // Step 4: Password & Recovery Gmail
   const [regPassword, setRegPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showRegPassword, setShowRegPassword] = useState(false);
+  const [recoveryGmail, setRecoveryGmail] = useState('');
+  const [verifiedRecoveryGmail, setVerifiedRecoveryGmail] = useState<
+    string | null
+  >(null);
+
+  // Final Recovery Key Backup Screen state
+  const [generatedRecoveryKey, setGeneratedRecoveryKey] = useState<string | null>(
+    null
+  );
+  const [createdAccountEmail, setCreatedAccountEmail] = useState('');
+  const [createdRecoveryGmail, setCreatedRecoveryGmail] = useState('');
+  const [recoveryKeySavedChecked, setRecoveryKeySavedChecked] = useState(false);
+  const [recoveryKeyCopied, setRecoveryKeyCopied] = useState(false);
+  const [recoveryBackupDownloaded, setRecoveryBackupDownloaded] =
+    useState(false);
 
   // Submission & Errors
   const [submitting, setSubmitting] = useState(false);
@@ -175,17 +225,38 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
     throw fatalError;
   }
 
-  // Close auth modal on Escape when not submitting
+  // Close auth modal on Escape when not submitting or on mandatory Recovery Key screen
   useEffect(() => {
     if (!authModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !submitting) {
+      if (e.key === 'Escape' && !submitting && !generatedRecoveryKey) {
         setAuthModalOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [authModalOpen, submitting]);
+  }, [authModalOpen, submitting, generatedRecoveryKey]);
+
+  // Tick 60s login brute-force lockout timer when active
+  useEffect(() => {
+    if (!loginLockoutUntil) return;
+    setLoginNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      const current = Date.now();
+      setLoginNowMs(current);
+      if (current >= loginLockoutUntil) {
+        setLoginLockoutUntil(null);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [loginLockoutUntil]);
+
+  const isLoginLockedOut = Boolean(
+    loginLockoutUntil && loginNowMs < loginLockoutUntil
+  );
+  const loginCooldownSeconds = loginLockoutUntil
+    ? Math.max(0, Math.ceil((loginLockoutUntil - loginNowMs) / 1000))
+    : 0;
 
   const normalizedLoginLocal = normalizeUsernameInput(loginUsername);
   const loginPreviewEmail = normalizedLoginLocal
@@ -207,16 +278,21 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
     .trim()
     .toLowerCase()}|${birthYear.trim()}`;
 
-  const passwordStrength = evaluatePasswordStrength(regPassword);
+  const isPasswordPolicyMet = isStrongPasswordValid(regPassword);
+  const isStep4RecoveryGmailVerified =
+    Boolean(verifiedRecoveryGmail) &&
+    normalizeRecoveryGmail(recoveryGmail) === verifiedRecoveryGmail;
 
   const openAuthModal = (nextMode: AuthMode) => {
     setMode(nextMode);
+    setRecoveryViewOpen(false);
     setErrorMessage(null);
     setAuthModalOpen(true);
   };
 
   const switchMode = (nextMode: AuthMode) => {
     setMode(nextMode);
+    setRecoveryViewOpen(false);
     setErrorMessage(null);
   };
 
@@ -449,13 +525,20 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
   const handleCreateAccount = async () => {
     setErrorMessage(null);
 
-    if (regPassword.length < 6) {
-      setErrorMessage('Use at least 6 characters for your password.');
+    const passwordPolicyError = validateStrongPassword(regPassword);
+    if (passwordPolicyError) {
+      setErrorMessage(passwordPolicyError);
       return;
     }
 
     if (regPassword !== confirmPassword) {
       setErrorMessage("Those passwords didn't match. Try again.");
+      return;
+    }
+
+    const recoveryGmailError = validateRecoveryGmail(recoveryGmail);
+    if (recoveryGmailError) {
+      setErrorMessage(recoveryGmailError);
       return;
     }
 
@@ -474,6 +557,15 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
     const cleanFirstName = firstName.trim();
     const cleanLastName = lastName.trim();
     const cleanDisplayName = buildFullDisplayName(cleanFirstName, cleanLastName);
+    const cleanRecoveryGmail = normalizeRecoveryGmail(recoveryGmail);
+
+    if (!verifiedRecoveryGmail || cleanRecoveryGmail !== verifiedRecoveryGmail) {
+      setErrorMessage(
+        'Please verify your Recovery Gmail with the 6-digit OTP code before creating your account.'
+      );
+      return;
+    }
+
     const fullEmail = selectedFullEmail;
 
     if (!fullEmail) {
@@ -483,6 +575,8 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
     }
 
     setSubmitting(true);
+    onRegistrationStart?.();
+    let createdAuthUser = false;
 
     try {
       const userCredential = await createUserWithEmailAndPassword(
@@ -490,10 +584,14 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
         fullEmail,
         regPassword
       );
+      createdAuthUser = true;
 
       await updateProfile(userCredential.user, {
         displayName: cleanDisplayName,
       });
+
+      const plainRecoveryKey = generateBackupRecoveryKey();
+      const recoveryKeyHash = await hashRecoveryKey(plainRecoveryKey);
 
       const uid = userCredential.user.uid;
       const directoryPath = `user_directory/${fullEmail}`;
@@ -501,7 +599,7 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
 
       try {
         const batch = writeBatch(db);
-        // Public lookup only (NO DOB/gender or private fields)
+        // Public lookup only (NO DOB/gender/recoveryGmail/recoveryKeyHash or private fields)
         batch.set(doc(db, 'user_directory', fullEmail), {
           uid,
           email: fullEmail,
@@ -517,6 +615,10 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
           displayName: cleanDisplayName,
           dob: dobResult.dob,
           gender: gender as GenderOption,
+          recoveryGmail: cleanRecoveryGmail,
+          recoveryGmailVerified: true,
+          recoveryGmailVerifiedAt: serverTimestamp(),
+          recoveryKeyHash,
           createdAt: serverTimestamp(),
         });
         await batch.commit();
@@ -529,6 +631,7 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
               `${directoryPath}, ${userProfilePath}`
             );
           } catch (wrapped) {
+            onRegistrationCancel?.();
             setFatalError(wrapped as Error);
             return;
           }
@@ -536,12 +639,48 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
         throw firestoreErr;
       }
 
-      onRegistered?.();
+      setCreatedAccountEmail(fullEmail);
+      setCreatedRecoveryGmail(cleanRecoveryGmail);
+      setGeneratedRecoveryKey(plainRecoveryKey);
+      setRecoveryKeySavedChecked(false);
+      setRecoveryKeyCopied(false);
+      setRecoveryBackupDownloaded(false);
     } catch (err) {
+      if (createdAuthUser) {
+        try {
+          await signOut(auth);
+        } catch {
+          // Ignore secondary cleanup error
+        }
+      }
+      onRegistrationCancel?.();
       setErrorMessage(mapFirebaseAuthError(err, 'register'));
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleCopyGeneratedKey = async () => {
+    if (!generatedRecoveryKey) return;
+    try {
+      await navigator.clipboard.writeText(generatedRecoveryKey);
+      setRecoveryKeyCopied(true);
+      window.setTimeout(() => setRecoveryKeyCopied(false), 2000);
+    } catch {
+      setErrorMessage(
+        'Clipboard access was blocked. Please use Download Backup (.txt) or copy the key manually.'
+      );
+    }
+  };
+
+  const handleDownloadGeneratedBackup = () => {
+    if (!generatedRecoveryKey || !createdAccountEmail) return;
+    downloadRecoveryBackupFile(
+      createdAccountEmail,
+      generatedRecoveryKey,
+      createdRecoveryGmail || undefined
+    );
+    setRecoveryBackupDownloaded(true);
   };
 
   const handleRegisterFormSubmit = (e: React.FormEvent) => {
@@ -561,6 +700,16 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
     e.preventDefault();
     setErrorMessage(null);
 
+    const currentNow = Date.now();
+    if (loginLockoutUntil && currentNow < loginLockoutUntil) {
+      setLoginNowMs(currentNow);
+      const waitSec = Math.ceil((loginLockoutUntil - currentNow) / 1000);
+      setErrorMessage(
+        `Too many failed sign-in attempts. Please wait ${waitSec}s before trying again.`
+      );
+      return;
+    }
+
     const usernameError = validateUsername(loginUsername);
     if (usernameError) {
       setErrorMessage(usernameError);
@@ -578,8 +727,41 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
     setSubmitting(true);
     try {
       await signInWithEmailAndPassword(auth, fullEmail, loginPassword);
+      setLoginFailedAttempts(0);
+      setLoginLockoutUntil(null);
     } catch (err) {
-      setErrorMessage(mapFirebaseAuthError(err, 'login'));
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code)
+          : '';
+      const isCredentialFailure =
+        code === 'auth/invalid-credential' ||
+        code === 'auth/wrong-password' ||
+        code === 'auth/user-not-found' ||
+        code === 'auth/too-many-requests';
+
+      if (isCredentialFailure) {
+        const nextAttempts = loginFailedAttempts + 1;
+        if (nextAttempts >= BRUTE_FORCE_MAX_ATTEMPTS) {
+          const until = Date.now() + BRUTE_FORCE_COOLDOWN_MS;
+          setLoginFailedAttempts(0);
+          setLoginLockoutUntil(until);
+          setLoginNowMs(Date.now());
+          setErrorMessage(
+            'Too many failed sign-in attempts (5/5). Locked for 60s before trying again.'
+          );
+        } else {
+          setLoginFailedAttempts(nextAttempts);
+          const remaining = BRUTE_FORCE_MAX_ATTEMPTS - nextAttempts;
+          setErrorMessage(
+            `${mapFirebaseAuthError(err, 'login')} (${remaining} ${
+              remaining === 1 ? 'attempt' : 'attempts'
+            } remaining before 60s cooldown.)`
+          );
+        }
+      } else {
+        setErrorMessage(mapFirebaseAuthError(err, 'login'));
+      }
     } finally {
       setSubmitting(false);
     }
@@ -597,7 +779,7 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
 
       {/* Sticky Glassmorphic Top Navigation (3-zone contract) */}
       <header className="sticky top-0 z-30 w-full border-b border-slate-200/75 bg-white/75 backdrop-blur-md">
-        <div className="mx-auto flex max-w-6xl items-center justify-between gap-8 px-6 py-3.5">
+        <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 sm:gap-8 px-4 sm:px-6 py-3.5">
           {/* Zone 1: Brand wordmark */}
           <a
             href="#top"
@@ -656,7 +838,7 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
 
       <main id="top" className="flex-1">
         {/* Hero Section */}
-        <section className="mx-auto max-w-6xl px-6 pt-12 pb-16 lg:pt-20 lg:pb-24">
+        <section className="mx-auto max-w-6xl px-4 sm:px-6 pt-10 pb-14 lg:pt-20 lg:pb-24">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-stretch">
             <div className="lg:col-span-6 flex flex-col justify-center space-y-7">
               <div className="space-y-5">
@@ -817,10 +999,10 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
           </div>
         </section>
 
-        {/* Feature Highlights Bento Grid */}
+        {/* Feature Highlights Grid (1 col mobile, 2 tablet, 3 desktop) */}
         <section
           id="features"
-          className="mx-auto max-w-6xl px-6 py-14 lg:py-20 border-t border-slate-200/70"
+          className="mx-auto max-w-6xl px-4 sm:px-6 py-12 lg:py-20 border-t border-slate-200/70"
         >
           <div className="max-w-2xl space-y-3">
             <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 [text-wrap:balance]">
@@ -832,13 +1014,13 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
             </p>
           </div>
 
-          <div className="mt-10 grid grid-cols-1 md:grid-cols-12 gap-5">
+          <div className="mt-8 sm:mt-10 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
             {FEATURE_HIGHLIGHTS.map((feature) => {
               const Icon = feature.icon;
               return (
                 <article
                   key={feature.title}
-                  className={`${feature.spanClass} rounded-2xl border border-slate-200/80 bg-white/75 backdrop-blur-md p-6 sm:p-7 shadow-xs transition-all duration-200 hover:-translate-y-0.5 hover:border-blue-200 hover:shadow-md`}
+                  className="rounded-2xl border border-white/90 bg-gradient-to-br from-white/90 to-slate-50/75 backdrop-blur-md p-6 shadow-xs ring-1 ring-slate-200/70 transition-all duration-200 hover:-translate-y-0.5 hover:border-blue-200 hover:shadow-md"
                 >
                   <div className="flex items-start gap-4">
                     <div
@@ -846,8 +1028,8 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
                     >
                       <Icon className="h-5 w-5" />
                     </div>
-                    <div className="space-y-1.5">
-                      <h3 className="font-display text-lg font-semibold text-slate-900">
+                    <div className="min-w-0 space-y-1.5">
+                      <h3 className="font-display text-base sm:text-lg font-semibold text-slate-900">
                         {feature.title}
                       </h3>
                       <p className="text-sm leading-relaxed text-slate-600">
@@ -864,7 +1046,7 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
         {/* Privacy & Architecture Section */}
         <section
           id="privacy"
-          className="mx-auto max-w-6xl px-6 py-14 lg:py-20 border-t border-slate-200/70"
+          className="mx-auto max-w-6xl px-4 sm:px-6 py-12 lg:py-20 border-t border-slate-200/70"
         >
           <div
             id="workspace"
@@ -941,19 +1123,21 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
           role="dialog"
           aria-modal="true"
           aria-labelledby="dakbox-auth-modal-title"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6"
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6"
         >
           {/* Backdrop */}
           <div
-            className="fixed inset-0 bg-slate-900/45 backdrop-blur-sm transition-opacity"
+            className="fixed inset-0 bg-slate-900/45 backdrop-blur-sm animate-dakbox-fade"
             onClick={() => {
-              if (!submitting) setAuthModalOpen(false);
+              if (!submitting && !generatedRecoveryKey) {
+                setAuthModalOpen(false);
+              }
             }}
             aria-hidden="true"
           />
 
           {/* Modal Card */}
-          <div className="relative z-10 w-full max-w-lg max-h-[92vh] overflow-y-auto rounded-3xl border border-white/80 bg-white/95 backdrop-blur-xl p-6 sm:p-8 shadow-2xl shadow-slate-900/20 ring-1 ring-slate-200/90">
+          <div className="relative z-10 w-full max-w-lg max-h-[92dvh] overflow-y-auto rounded-3xl border border-white/80 bg-white/95 backdrop-blur-xl p-5 sm:p-8 shadow-2xl shadow-slate-900/20 ring-1 ring-slate-200/90 animate-dakbox-modal">
             <div className="flex items-center justify-between gap-4 pb-5 border-b border-slate-100">
               <div className="flex items-center gap-2.5">
                 <DakBoxLogo size="sm" />
@@ -961,52 +1145,177 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
                   DakBox
                 </span>
               </div>
-              <button
-                type="button"
-                disabled={submitting}
-                onClick={() => setAuthModalOpen(false)}
-                aria-label="Close authentication modal"
-                className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-500 transition-colors hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-blue-600"
-              >
-                <X className="h-4 w-4" />
-              </button>
+              {!generatedRecoveryKey && (
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => setAuthModalOpen(false)}
+                  aria-label="Close authentication modal"
+                  className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-500 transition-colors hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-blue-600"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              )}
             </div>
 
-            {/* Segmented Mode Switcher */}
-            <div
-              role="tablist"
-              aria-label="Authentication mode"
-              className="mt-5 grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === 'login'}
-                onClick={() => switchMode('login')}
-                className={`min-h-[40px] rounded-lg px-4 py-2 text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
-                  mode === 'login'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Sign In
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === 'register'}
-                onClick={() => switchMode('register')}
-                className={`min-h-[40px] rounded-lg px-4 py-2 text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
-                  mode === 'register'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Create Account
-              </button>
-            </div>
+            {generatedRecoveryKey ? (
+              <div className="mt-6 space-y-5">
+                <div className="flex items-start gap-3.5">
+                  <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-blue-200 bg-blue-50 text-blue-700">
+                    <KeyRound className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <h2
+                      id="dakbox-auth-modal-title"
+                      className="font-display text-xl sm:text-2xl font-semibold tracking-tight text-slate-900"
+                    >
+                      Save Your Backup Recovery Key
+                    </h2>
+                    <p className="mt-1 text-sm leading-relaxed text-slate-600">
+                      Your{' '}
+                      <span className="font-mono font-semibold text-slate-800">
+                        {createdAccountEmail}
+                      </span>{' '}
+                      account is ready. Save this one-time key safely—DakBox only stores a SHA-256 hash and cannot display it again.
+                    </p>
+                  </div>
+                </div>
 
-            {mode === 'register' ? (
+                {errorMessage && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-3 rounded-xl border border-red-200 bg-red-50/90 p-3.5 text-sm text-red-800"
+                  >
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+                    <span className="leading-relaxed">{errorMessage}</span>
+                  </div>
+                )}
+
+                <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-5 space-y-3.5">
+                  <div className="flex items-center justify-between text-xs text-slate-500">
+                    <span className="font-medium text-slate-700">
+                      Backup Recovery Key
+                    </span>
+                    <span className="font-mono">SHA-256 protected</span>
+                  </div>
+
+                  <div className="rounded-xl border border-slate-300 bg-white px-4 py-3.5 text-center shadow-2xs">
+                    <code className="font-mono text-lg sm:text-xl font-bold tracking-wider text-slate-900 select-all">
+                      {generatedRecoveryKey}
+                    </code>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyGeneratedKey()}
+                      className="flex-1 min-h-[42px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap"
+                    >
+                      {recoveryKeyCopied ? (
+                        <>
+                          <Check className="h-4 w-4 text-emerald-600" />
+                          <span className="text-emerald-700">Copied Key</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-4 w-4" />
+                          <span>Copy Key</span>
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleDownloadGeneratedBackup}
+                      className="flex-1 min-h-[42px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap"
+                    >
+                      {recoveryBackupDownloaded ? (
+                        <>
+                          <Check className="h-4 w-4 text-emerald-600" />
+                          <span className="text-emerald-700">
+                            Backup Downloaded
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <Download className="h-4 w-4" />
+                          <span>Download Backup (.txt)</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-700 transition-colors hover:bg-slate-50/70 select-none">
+                  <input
+                    type="checkbox"
+                    checked={recoveryKeySavedChecked}
+                    onChange={(e) =>
+                      setRecoveryKeySavedChecked(e.target.checked)
+                    }
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 accent-blue-600 shrink-0"
+                  />
+                  <span className="font-medium text-slate-800">
+                    I have safely saved my Recovery Key
+                  </span>
+                </label>
+
+                <button
+                  type="button"
+                  disabled={!recoveryKeySavedChecked}
+                  onClick={() => onRegistered?.()}
+                  className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-6 py-3 text-sm font-semibold text-white shadow-sm shadow-blue-600/20 transition-all hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+                >
+                  <span>Continue to DakBox</span>
+                  <ArrowRight className="h-4 w-4" />
+                </button>
+              </div>
+            ) : recoveryViewOpen ? (
+              <PasswordRecoveryView
+                initialUsername={loginUsername}
+                onBackToSignIn={() => {
+                  setErrorMessage(null);
+                  setRecoveryViewOpen(false);
+                }}
+                onFatalError={(err) => setFatalError(err)}
+              />
+            ) : (
+              <>
+                {/* Segmented Mode Switcher */}
+                <div
+                  role="tablist"
+                  aria-label="Authentication mode"
+                  className="mt-5 grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={mode === 'login'}
+                    onClick={() => switchMode('login')}
+                    className={`min-h-[40px] rounded-lg px-4 py-2 text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+                      mode === 'login'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Sign In
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={mode === 'register'}
+                    onClick={() => switchMode('register')}
+                    className={`min-h-[40px] rounded-lg px-4 py-2 text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+                      mode === 'register'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Create Account
+                  </button>
+                </div>
+
+                {mode === 'register' ? (
               <>
                 {/* Step Progress Bar */}
                 <div className="mt-6 space-y-2.5" aria-label="Registration progress">
@@ -1493,13 +1802,13 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
                             type={showRegPassword ? 'text' : 'password'}
                             autoComplete="new-password"
                             required
-                            minLength={6}
+                            minLength={8}
                             value={regPassword}
                             onChange={(e) => {
                               setRegPassword(e.target.value);
                               if (errorMessage) setErrorMessage(null);
                             }}
-                            placeholder="Create a strong password"
+                            placeholder="8+ chars, upper, lower & number"
                             className="block w-full min-h-[44px] rounded-xl border border-slate-300 bg-white pl-10 pr-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
                           />
                         </div>
@@ -1520,7 +1829,7 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
                             type={showRegPassword ? 'text' : 'password'}
                             autoComplete="new-password"
                             required
-                            minLength={6}
+                            minLength={8}
                             value={confirmPassword}
                             onChange={(e) => {
                               setConfirmPassword(e.target.value);
@@ -1532,88 +1841,10 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
                         </div>
                       </div>
 
-                      {/* Password Strength Indicator */}
-                      {regPassword.length > 0 && (
-                        <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3.5">
-                          <div className="flex items-center justify-between text-xs">
-                            <span className="text-slate-600">
-                              Password strength
-                            </span>
-                            <span
-                              className={`font-semibold ${
-                                passwordStrength.score === 3
-                                  ? 'text-emerald-700'
-                                  : passwordStrength.score === 2
-                                  ? 'text-amber-700'
-                                  : 'text-red-700'
-                              }`}
-                            >
-                              {passwordStrength.label}
-                            </span>
-                          </div>
-                          <div className="grid grid-cols-3 gap-1.5">
-                            {[1, 2, 3].map((segment) => {
-                              const active = passwordStrength.score >= segment;
-                              const barColor =
-                                passwordStrength.score === 3
-                                  ? 'bg-emerald-600'
-                                  : passwordStrength.score === 2
-                                  ? 'bg-amber-500'
-                                  : 'bg-red-500';
-                              return (
-                                <div
-                                  key={segment}
-                                  className={`h-1.5 rounded-full transition-colors ${
-                                    active ? barColor : 'bg-slate-200'
-                                  }`}
-                                />
-                              );
-                            })}
-                          </div>
-                          <div className="grid grid-cols-2 gap-x-3 gap-y-1 pt-1 text-[11px]">
-                            <span
-                              className={`inline-flex items-center gap-1 ${
-                                passwordStrength.checks.minLength
-                                  ? 'text-emerald-700'
-                                  : 'text-slate-500'
-                              }`}
-                            >
-                              <Check className="h-3 w-3 shrink-0" />
-                              8+ characters
-                            </span>
-                            <span
-                              className={`inline-flex items-center gap-1 ${
-                                passwordStrength.checks.hasCaseMix
-                                  ? 'text-emerald-700'
-                                  : 'text-slate-500'
-                              }`}
-                            >
-                              <Check className="h-3 w-3 shrink-0" />
-                              Upper &amp; lowercase
-                            </span>
-                            <span
-                              className={`inline-flex items-center gap-1 ${
-                                passwordStrength.checks.hasNumber
-                                  ? 'text-emerald-700'
-                                  : 'text-slate-500'
-                              }`}
-                            >
-                              <Check className="h-3 w-3 shrink-0" />
-                              Number
-                            </span>
-                            <span
-                              className={`inline-flex items-center gap-1 ${
-                                passwordStrength.checks.hasSymbol
-                                  ? 'text-emerald-700'
-                                  : 'text-slate-500'
-                              }`}
-                            >
-                              <Check className="h-3 w-3 shrink-0" />
-                              Symbol
-                            </span>
-                          </div>
-                        </div>
-                      )}
+                      <PasswordRequirementsChecklist
+                        password={regPassword}
+                        showStrengthBar
+                      />
 
                       <label className="inline-flex cursor-pointer items-center gap-2.5 text-sm text-slate-700 select-none">
                         <input
@@ -1624,6 +1855,27 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
                         />
                         <span>Show password</span>
                       </label>
+
+                      <div className="border-t border-slate-200/80 pt-4">
+                        <RecoveryGmailOtpVerifier
+                          idPrefix="signup"
+                          emailValue={recoveryGmail}
+                          onEmailChange={(val) => {
+                            setRecoveryGmail(val);
+                            if (errorMessage) setErrorMessage(null);
+                          }}
+                          verifiedEmail={verifiedRecoveryGmail}
+                          onVerified={(verified) => {
+                            setVerifiedRecoveryGmail(verified);
+                            if (errorMessage) setErrorMessage(null);
+                          }}
+                          onVerificationCleared={() =>
+                            setVerifiedRecoveryGmail(null)
+                          }
+                          disabled={submitting}
+                          helperText="Required for account recovery. Click Send Verification Code and enter the 6-digit OTP before creating your account."
+                        />
+                      </div>
 
                       <div className="pt-2 flex items-center justify-between gap-3">
                         <button
@@ -1641,7 +1893,11 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
 
                         <button
                           type="submit"
-                          disabled={submitting}
+                          disabled={
+                            submitting ||
+                            !isStep4RecoveryGmailVerified ||
+                            !isPasswordPolicyMet
+                          }
                           className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-6 py-2.5 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
                         >
                           {submitting ? (
@@ -1675,7 +1931,23 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
                   </p>
                 </div>
 
-                {errorMessage && (
+                {isLoginLockedOut && (
+                  <div
+                    role="alert"
+                    className="mt-5 flex items-start gap-3 rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-sm font-medium text-amber-950"
+                  >
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                    <span className="leading-relaxed">
+                      Too many failed sign-in attempts. Please wait{' '}
+                      <span className="font-mono font-bold tabular-nums">
+                        {loginCooldownSeconds}s
+                      </span>{' '}
+                      before trying again.
+                    </span>
+                  </div>
+                )}
+
+                {errorMessage && !isLoginLockedOut && (
                   <div
                     role="alert"
                     className="mt-5 flex items-start gap-3 rounded-xl border border-red-200 bg-red-50/90 p-3.5 text-sm text-red-800"
@@ -1707,6 +1979,7 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
                         autoCorrect="off"
                         spellCheck={false}
                         required
+                        disabled={submitting || isLoginLockedOut}
                         value={loginUsername}
                         onChange={(e) => {
                           setLoginUsername(e.target.value);
@@ -1714,7 +1987,7 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
                         }}
                         placeholder="rahim"
                         aria-describedby="dakbox-domain-suffix"
-                        className="min-w-0 flex-1 min-h-[44px] bg-transparent px-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                        className="min-w-0 flex-1 min-h-[44px] bg-transparent px-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none disabled:bg-slate-50"
                       />
                       <span
                         id="dakbox-domain-suffix"
@@ -1754,13 +2027,14 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
                         autoComplete="current-password"
                         required
                         minLength={6}
+                        disabled={submitting || isLoginLockedOut}
                         value={loginPassword}
                         onChange={(e) => {
                           setLoginPassword(e.target.value);
                           if (errorMessage) setErrorMessage(null);
                         }}
                         placeholder="Enter your password"
-                        className="block w-full min-h-[44px] rounded-xl border border-slate-300 bg-white pl-10 pr-11 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                        className="block w-full min-h-[44px] rounded-xl border border-slate-300 bg-white pl-10 pr-11 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50"
                       />
                       <button
                         type="button"
@@ -1777,11 +2051,23 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
                         )}
                       </button>
                     </div>
+                    <div className="mt-2 flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setErrorMessage(null);
+                          setRecoveryViewOpen(true);
+                        }}
+                        className="text-xs font-semibold text-blue-600 hover:text-blue-700 hover:underline focus-visible:outline-2 focus-visible:outline-blue-600 rounded"
+                      >
+                        Forgot Password?
+                      </button>
+                    </div>
                   </div>
 
                   <button
                     type="submit"
-                    disabled={submitting}
+                    disabled={submitting || isLoginLockedOut}
                     className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
                   >
                     {submitting ? (
@@ -1789,6 +2075,10 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
                         <Loader2 className="h-4 w-4 animate-spin" />
                         <span>Signing in...</span>
                       </>
+                    ) : isLoginLockedOut ? (
+                      <span className="font-mono tabular-nums">
+                        Locked — Wait {loginCooldownSeconds}s
+                      </span>
                     ) : (
                       <>
                         <span>Sign In to DakBox</span>
@@ -1800,31 +2090,33 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
               </>
             )}
 
-            <div className="mt-6 border-t border-slate-100 pt-5 text-center text-sm text-slate-600">
-              {mode === 'register' ? (
-                <span>
-                  Already have a DakBox address?{' '}
-                  <button
-                    type="button"
-                    onClick={() => switchMode('login')}
-                    className="font-semibold text-blue-600 hover:text-blue-700 hover:underline focus-visible:outline-2 focus-visible:outline-blue-600"
-                  >
-                    Sign in
-                  </button>
-                </span>
-              ) : (
-                <span>
-                  New to DakBox?{' '}
-                  <button
-                    type="button"
-                    onClick={() => switchMode('register')}
-                    className="font-semibold text-blue-600 hover:text-blue-700 hover:underline focus-visible:outline-2 focus-visible:outline-blue-600"
-                  >
-                    Create an account
-                  </button>
-                </span>
-              )}
-            </div>
+              <div className="mt-6 border-t border-slate-100 pt-5 text-center text-sm text-slate-600">
+                {mode === 'register' ? (
+                  <span>
+                    Already have a DakBox address?{' '}
+                    <button
+                      type="button"
+                      onClick={() => switchMode('login')}
+                      className="font-semibold text-blue-600 hover:text-blue-700 hover:underline focus-visible:outline-2 focus-visible:outline-blue-600"
+                    >
+                      Sign in
+                    </button>
+                  </span>
+                ) : (
+                  <span>
+                    New to DakBox?{' '}
+                    <button
+                      type="button"
+                      onClick={() => switchMode('register')}
+                      className="font-semibold text-blue-600 hover:text-blue-700 hover:underline focus-visible:outline-2 focus-visible:outline-blue-600"
+                    >
+                      Create an account
+                    </button>
+                  </span>
+                )}
+              </div>
+            </>
+            )}
           </div>
         </div>
       )}

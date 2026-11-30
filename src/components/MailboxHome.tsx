@@ -54,6 +54,8 @@ import {
   MailboxNavFolder,
 } from '../types/email';
 import {
+  BRUTE_FORCE_COOLDOWN_MS,
+  BRUTE_FORCE_MAX_ATTEMPTS,
   buildDakBoxEmail,
   DAKBOX_DOMAIN,
   DISPLAY_NAME_MAX_LENGTH,
@@ -71,7 +73,9 @@ import {
   OperationType,
 } from '../utils/firestoreErrors';
 import { ComposeModal, SentEmailPayload } from './ComposeModal';
+import { AccountSecurityModal } from './AccountSecurityModal';
 import { DakBoxLogo } from './DakBoxLogo';
+import { RecoveryGmailOtpVerifier } from './RecoveryGmailOtpVerifier';
 
 interface MailboxHomeProps {
   firebaseUser: FirebaseUser;
@@ -226,9 +230,20 @@ export function MailboxHome({
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [fatalError, setFatalError] = useState<Error | null>(null);
 
-  // Private user profile state (aliases & Secret Vault PIN)
+  // Private user profile state (aliases, Secret Vault PIN, recovery settings)
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [userProfileLoading, setUserProfileLoading] = useState(true);
+
+  // Mandatory Recovery Gmail verification gate state
+  const [gateGmailInput, setGateGmailInput] = useState('');
+  const [gateSaving, setGateSaving] = useState(false);
+  const [gateError, setGateError] = useState<string | null>(null);
+  const gateInitializedRef = useRef(false);
+
+  // Top-right user menu & Account & Security modal state
+  const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const [securityModalOpen, setSecurityModalOpen] = useState(false);
+  const userMenuRef = useRef<HTMLDivElement | null>(null);
 
   // Burner Aliases modal state
   const [aliasesModalOpen, setAliasesModalOpen] = useState(false);
@@ -247,6 +262,9 @@ export function MailboxHome({
   const [vaultPinConfirm, setVaultPinConfirm] = useState('');
   const [vaultPinError, setVaultPinError] = useState<string | null>(null);
   const [vaultPinSaving, setVaultPinSaving] = useState(false);
+  const [vaultFailedAttempts, setVaultFailedAttempts] = useState(0);
+  const [vaultLockoutUntil, setVaultLockoutUntil] = useState<number | null>(null);
+  const [vaultNowMs, setVaultNowMs] = useState<number>(() => Date.now());
   const [movingFolderId, setMovingFolderId] = useState<string | null>(null);
 
   // Inline Reply state
@@ -309,6 +327,45 @@ export function MailboxHome({
     }, 4500);
     return () => window.clearTimeout(timer);
   }, [toastMessage]);
+
+  useEffect(() => {
+    if (!vaultLockoutUntil) return;
+    setVaultNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      const current = Date.now();
+      setVaultNowMs(current);
+      if (current >= vaultLockoutUntil) {
+        setVaultLockoutUntil(null);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [vaultLockoutUntil]);
+
+  useEffect(() => {
+    if (!userMenuOpen) return;
+
+    const handlePointerDown = (e: MouseEvent) => {
+      if (
+        userMenuRef.current &&
+        !userMenuRef.current.contains(e.target as Node)
+      ) {
+        setUserMenuOpen(false);
+      }
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setUserMenuOpen(false);
+      }
+    };
+
+    document.addEventListener('mousedown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [userMenuOpen]);
 
   useEffect(() => {
     if (!showReplyEmojiPicker) return;
@@ -410,6 +467,8 @@ export function MailboxHome({
   }, [selectedEmailId]);
 
   useEffect(() => {
+    gateInitializedRef.current = false;
+
     if (!firebaseUser?.uid) {
       setUserProfile(null);
       setUserProfileLoading(false);
@@ -429,6 +488,20 @@ export function MailboxHome({
               ? data.aliases.filter((item): item is string => typeof item === 'string')
               : [],
             vaultPin: typeof data.vaultPin === 'string' ? data.vaultPin : undefined,
+            vaultPinHash:
+              typeof data.vaultPinHash === 'string'
+                ? data.vaultPinHash
+                : undefined,
+            recoveryGmail:
+              typeof data.recoveryGmail === 'string'
+                ? data.recoveryGmail
+                : undefined,
+            recoveryGmailVerified: Boolean(data.recoveryGmailVerified),
+            recoveryGmailVerifiedAt: data.recoveryGmailVerifiedAt ?? null,
+            recoveryKeyHash:
+              typeof data.recoveryKeyHash === 'string'
+                ? data.recoveryKeyHash
+                : undefined,
           });
         } else {
           setUserProfile(null);
@@ -451,7 +524,16 @@ export function MailboxHome({
   }, [firebaseUser.uid]);
 
   useEffect(() => {
-    if (!firebaseUser?.uid) {
+    if (userProfileLoading || gateInitializedRef.current) return;
+    gateInitializedRef.current = true;
+    setGateGmailInput(userProfile?.recoveryGmail ?? '');
+    setGateError(null);
+  }, [userProfileLoading, userProfile?.recoveryGmail]);
+
+  const isRecoveryGmailVerified = Boolean(userProfile?.recoveryGmailVerified);
+
+  useEffect(() => {
+    if (!firebaseUser?.uid || !isRecoveryGmailVerified) {
       setEmails([]);
       setEmailsLoading(false);
       return;
@@ -563,7 +645,7 @@ export function MailboxHome({
     );
 
     return () => unsubscribe();
-  }, [firebaseUser.uid]);
+  }, [firebaseUser.uid, isRecoveryGmailVerified]);
 
   const hasExpiringEmails = useMemo(
     () => emails.some((item) => Boolean(item.expiresAt)),
@@ -690,6 +772,13 @@ export function MailboxHome({
     return found;
   }, [emails, selectedEmailId, vaultUnlocked]);
 
+  const isVaultLockedOut = Boolean(
+    vaultLockoutUntil && vaultNowMs < vaultLockoutUntil
+  );
+  const vaultCooldownSeconds = vaultLockoutUntil
+    ? Math.max(0, Math.ceil((vaultLockoutUntil - vaultNowMs) / 1000))
+    : 0;
+
   const handleSelectFolder = (folder: MailboxNavFolder) => {
     setMobileSidebarOpen(false);
     if (folder === 'vault') {
@@ -700,9 +789,16 @@ export function MailboxHome({
         setVaultPinInput('');
         setVaultPinConfirm('');
         setVaultPinError(null);
-        setVaultModalMode(userProfile?.vaultPin ? 'unlock' : 'create');
+        setVaultModalMode(
+          userProfile?.vaultPinHash || userProfile?.vaultPin
+            ? 'unlock'
+            : 'create'
+        );
       }
       return;
+    }
+    if (vaultUnlocked) {
+      setVaultUnlocked(false);
     }
     setActiveFolder(folder);
     setSelectedEmailId(null);
@@ -943,6 +1039,18 @@ export function MailboxHome({
     if (!vaultModalMode || vaultPinSaving) return;
     setVaultPinError(null);
 
+    if (vaultModalMode === 'unlock') {
+      const currentNow = Date.now();
+      if (vaultLockoutUntil && currentNow < vaultLockoutUntil) {
+        setVaultNowMs(currentNow);
+        const waitSec = Math.ceil((vaultLockoutUntil - currentNow) / 1000);
+        setVaultPinError(
+          `Too many wrong PIN attempts. Please wait ${waitSec}s before trying again.`
+        );
+        return;
+      }
+    }
+
     const cleanPin = vaultPinInput.trim();
     if (!/^\d{4}$/.test(cleanPin)) {
       setVaultPinError('Enter a valid 4-digit numeric PIN (0000–9999).');
@@ -965,7 +1073,7 @@ export function MailboxHome({
         isUpdateOp = userSnap.exists();
         if (isUpdateOp) {
           await updateDoc(userRef, {
-            vaultPin: hashed,
+            vaultPinHash: hashed,
             updatedAt: serverTimestamp(),
           });
         } else {
@@ -975,10 +1083,12 @@ export function MailboxHome({
             displayName: (effectiveDisplayName || emailAddress)
               .trim()
               .slice(0, DISPLAY_NAME_MAX_LENGTH),
-            vaultPin: hashed,
+            vaultPinHash: hashed,
             createdAt: serverTimestamp(),
           });
         }
+        setVaultFailedAttempts(0);
+        setVaultLockoutUntil(null);
         setVaultUnlocked(true);
         setVaultModalMode(null);
         setVaultPinInput('');
@@ -1006,17 +1116,56 @@ export function MailboxHome({
       return;
     }
 
-    // Unlock mode
+    // Unlock mode (SHA-256 hash comparison + automatic migration for legacy vaultPin accounts)
     setVaultPinSaving(true);
     try {
       const hashed = await hashVaultPin(firebaseUser.uid, cleanPin);
-      const storedPin = userProfile?.vaultPin || '';
-      if (hashed !== storedPin && cleanPin !== storedPin) {
-        setVaultPinError('Incorrect 4-digit PIN. Please try again.');
+      const storedHash = userProfile?.vaultPinHash || '';
+      const legacyPin = userProfile?.vaultPin || '';
+
+      let isMatch = false;
+      if (storedHash) {
+        isMatch = hashed === storedHash;
+      } else if (legacyPin) {
+        isMatch = hashed === legacyPin || cleanPin === legacyPin;
+      }
+
+      if (!isMatch) {
+        const nextAttempts = vaultFailedAttempts + 1;
         setVaultPinInput('');
+        if (nextAttempts >= BRUTE_FORCE_MAX_ATTEMPTS) {
+          const until = Date.now() + BRUTE_FORCE_COOLDOWN_MS;
+          setVaultFailedAttempts(0);
+          setVaultLockoutUntil(until);
+          setVaultNowMs(Date.now());
+          setVaultPinError(
+            'Too many wrong PIN attempts (5/5). Locked for 60s before trying again.'
+          );
+        } else {
+          setVaultFailedAttempts(nextAttempts);
+          const remaining = BRUTE_FORCE_MAX_ATTEMPTS - nextAttempts;
+          setVaultPinError(
+            `Incorrect 4-digit PIN. ${remaining} ${
+              remaining === 1 ? 'attempt' : 'attempts'
+            } remaining before 60s cooldown.`
+          );
+        }
         return;
       }
 
+      if (!storedHash && legacyPin) {
+        try {
+          await updateDoc(doc(db, 'users', firebaseUser.uid), {
+            vaultPinHash: hashed,
+            updatedAt: serverTimestamp(),
+          });
+        } catch {
+          // Non-blocking legacy migration; vault still unlocks
+        }
+      }
+
+      setVaultFailedAttempts(0);
+      setVaultLockoutUntil(null);
       setVaultUnlocked(true);
       setVaultModalMode(null);
       setVaultPinInput('');
@@ -1736,6 +1885,78 @@ export function MailboxHome({
     }
   };
 
+  const handleCompleteMandatoryVerification = async (verifiedGmail: string) => {
+    if (gateSaving) return;
+    setGateError(null);
+    setGateSaving(true);
+
+    const userDocPath = `users/${firebaseUser.uid}`;
+    const userRef = doc(db, 'users', firebaseUser.uid);
+    let isUpdateOp = true;
+
+    try {
+      const userSnap = await getDoc(userRef);
+      isUpdateOp = userSnap.exists();
+      if (isUpdateOp) {
+        await updateDoc(userRef, {
+          recoveryGmail: verifiedGmail,
+          recoveryGmailVerified: true,
+          recoveryGmailVerifiedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(userRef, {
+          uid: firebaseUser.uid,
+          email: emailAddress,
+          displayName: (effectiveDisplayName || emailAddress)
+            .trim()
+            .slice(0, DISPLAY_NAME_MAX_LENGTH),
+          recoveryGmail: verifiedGmail,
+          recoveryGmailVerified: true,
+          recoveryGmailVerifiedAt: serverTimestamp(),
+          createdAt: serverTimestamp(),
+        });
+      }
+      setUserProfile((prev) =>
+        prev
+          ? {
+              ...prev,
+              recoveryGmail: verifiedGmail,
+              recoveryGmailVerified: true,
+            }
+          : {
+              uid: firebaseUser.uid,
+              email: emailAddress,
+              displayName: (effectiveDisplayName || emailAddress)
+                .trim()
+                .slice(0, DISPLAY_NAME_MAX_LENGTH),
+              recoveryGmail: verifiedGmail,
+              recoveryGmailVerified: true,
+            }
+      );
+      setToastMessage('Recovery Gmail verified! Your inbox is unlocked.');
+    } catch (error) {
+      if (isPermissionError(error)) {
+        try {
+          handleFirestoreError(
+            error,
+            isUpdateOp ? OperationType.UPDATE : OperationType.CREATE,
+            userDocPath
+          );
+        } catch (wrapped) {
+          setFatalError(wrapped as Error);
+          return;
+        }
+      }
+      setGateError(
+        'Could not save your verified Recovery Gmail right now. Please try again.'
+      );
+      throw error;
+    } finally {
+      setGateSaving(false);
+    }
+  };
+
   const folderLabel =
     activeFolder === 'inbox'
       ? 'Inbox'
@@ -1744,6 +1965,101 @@ export function MailboxHome({
         : activeFolder === 'vault'
           ? 'Secret Vault 🔐'
           : 'Sent';
+
+  if (userProfileLoading) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-6 text-slate-900">
+        <div className="w-full max-w-sm rounded-3xl border border-slate-200/80 bg-white p-8 shadow-sm text-center space-y-4">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-blue-50 text-blue-600">
+            <DakBoxLogo size="md" />
+          </div>
+          <div className="flex items-center justify-center gap-2.5 text-sm font-medium text-slate-700">
+            <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
+            <span>Checking account security...</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!isRecoveryGmailVerified) {
+    return (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="mandatory-verification-title"
+        className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 backdrop-blur-sm p-4 sm:p-6 overflow-y-auto"
+      >
+        <div className="w-full max-w-lg rounded-3xl border border-slate-200 bg-white p-6 sm:p-8 shadow-2xl space-y-6 my-auto">
+          <div className="flex items-start gap-3.5 border-b border-slate-100 pb-5">
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-amber-200 bg-amber-50 text-amber-700">
+              <ShieldCheck className="h-5 w-5" />
+            </div>
+            <div className="min-w-0">
+              <h1
+                id="mandatory-verification-title"
+                className="font-display text-xl sm:text-2xl font-bold tracking-tight text-slate-900"
+              >
+                Action Required: Secure Your Account
+              </h1>
+              <p className="mt-1.5 text-sm leading-relaxed text-slate-600">
+                Verify a Recovery Gmail address for{' '}
+                <span className="font-mono font-semibold text-slate-800">
+                  {emailAddress}
+                </span>{' '}
+                to unlock your DakBox Inbox.
+              </p>
+            </div>
+          </div>
+
+          {gateError && (
+            <div
+              role="alert"
+              className="flex items-start gap-2.5 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800"
+            >
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+              <span>{gateError}</span>
+            </div>
+          )}
+
+          <RecoveryGmailOtpVerifier
+            idPrefix="mandatory-gate"
+            emailValue={gateGmailInput}
+            onEmailChange={(val) => {
+              setGateGmailInput(val);
+              if (gateError) setGateError(null);
+            }}
+            verifiedEmail={null}
+            onVerified={handleCompleteMandatoryVerification}
+            disabled={gateSaving || signingOut}
+            label="Recovery Gmail Address"
+            helperText="Enter your external Gmail address, send a 6-digit verification code, and enter the code to unlock your Inbox."
+            submitButtonLabel="Verify"
+            verifyingLabel="Unlocking..."
+          />
+
+          <div className="flex items-center justify-between gap-4 border-t border-slate-100 pt-4">
+            <p className="text-xs text-slate-500">
+              Verification is mandatory before accessing your mailbox.
+            </p>
+            <button
+              type="button"
+              disabled={gateSaving || signingOut}
+              onClick={() => void handleSignOut()}
+              className="min-h-[40px] inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 shadow-2xs transition-colors hover:bg-slate-50 hover:text-slate-900 disabled:opacity-60 whitespace-nowrap shrink-0"
+            >
+              {signingOut ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <LogOut className="h-4 w-4" />
+              )}
+              <span>Logout</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
@@ -1757,7 +2073,7 @@ export function MailboxHome({
               onClick={() => setMobileSidebarOpen((prev) => !prev)}
               aria-label="Toggle navigation menu"
               aria-expanded={mobileSidebarOpen}
-              className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 lg:hidden"
+              className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 md:hidden"
             >
               <Menu className="h-5 w-5" />
             </button>
@@ -1799,25 +2115,8 @@ export function MailboxHome({
             </div>
           </div>
 
-          {/* Right: Circular Avatar, Display Name, @dakbox.com address, Aliases, Logout */}
+          {/* Right: User Menu (Account & Security), Aliases, Logout */}
           <div className="flex items-center gap-2.5 shrink-0">
-            <div className="hidden sm:flex items-center gap-2.5 min-w-0">
-              <div
-                aria-hidden="true"
-                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full font-display text-xs font-bold shadow-xs ${getAvatarStyle(
-                  emailAddress || effectiveDisplayName
-                )}`}
-              >
-                {getInitials(effectiveDisplayName)}
-              </div>
-              <span className="max-w-[140px] truncate text-sm font-semibold text-slate-900">
-                {profileLoading ? 'Loading...' : effectiveDisplayName}
-              </span>
-              <span className="max-w-[185px] truncate rounded-lg border border-slate-200/90 bg-slate-100/80 px-2.5 py-1 font-mono text-xs text-slate-700">
-                {emailAddress}
-              </span>
-            </div>
-
             <button
               type="button"
               onClick={handleOpenAliasesModal}
@@ -1831,11 +2130,122 @@ export function MailboxHome({
               )}
             </button>
 
+            <div ref={userMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setUserMenuOpen((prev) => !prev)}
+                aria-haspopup="menu"
+                aria-expanded={userMenuOpen}
+                aria-label="Open user account menu"
+                className={`inline-flex min-h-[40px] items-center gap-2 rounded-xl border px-2.5 py-1.5 text-left transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+                  userMenuOpen
+                    ? 'border-blue-300 bg-blue-50/60 shadow-xs'
+                    : 'border-slate-200 bg-white hover:bg-slate-50 hover:border-slate-300'
+                }`}
+              >
+                <div
+                  aria-hidden="true"
+                  className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full font-display text-xs font-bold shadow-xs ${getAvatarStyle(
+                    emailAddress || effectiveDisplayName
+                  )}`}
+                >
+                  {getInitials(effectiveDisplayName)}
+                </div>
+                <div className="hidden sm:flex items-center gap-2 min-w-0">
+                  <span className="max-w-[130px] truncate text-sm font-semibold text-slate-900">
+                    {profileLoading ? 'Loading...' : effectiveDisplayName}
+                  </span>
+                  <span className="hidden xl:inline max-w-[175px] truncate rounded-md border border-slate-200/90 bg-slate-100/80 px-2 py-0.5 font-mono text-xs text-slate-700">
+                    {emailAddress}
+                  </span>
+                </div>
+                <ChevronDown
+                  className={`h-4 w-4 text-slate-500 transition-transform ${
+                    userMenuOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+
+              {userMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="User account menu"
+                  className="absolute right-0 mt-2 w-64 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xl z-40 animate-dakbox-slide-up"
+                >
+                  <div className="border-b border-slate-100 px-3 py-2.5">
+                    <p className="text-sm font-semibold text-slate-900 truncate">
+                      {effectiveDisplayName}
+                    </p>
+                    <p className="mt-0.5 font-mono text-xs text-slate-500 truncate">
+                      {emailAddress}
+                    </p>
+                  </div>
+
+                  <div className="py-1 space-y-0.5">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setUserMenuOpen(false);
+                        setSecurityModalOpen(true);
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900 whitespace-nowrap"
+                    >
+                      <ShieldCheck className="h-4 w-4 text-blue-600 shrink-0" />
+                      <span>Account &amp; Security</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setUserMenuOpen(false);
+                        handleOpenAliasesModal();
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900 whitespace-nowrap"
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <span aria-hidden="true" className="text-sm leading-none">
+                          🎭
+                        </span>
+                        <span>Burner Aliases</span>
+                      </span>
+                      {userAliases.length > 0 && (
+                        <span className="font-mono text-xs tabular-nums text-slate-500">
+                          {userAliases.length}
+                        </span>
+                      )}
+                    </button>
+                  </div>
+
+                  <div className="border-t border-slate-100 pt-1">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={signingOut}
+                      onClick={() => {
+                        setUserMenuOpen(false);
+                        void handleSignOut();
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium text-red-700 transition-colors hover:bg-red-50 disabled:opacity-60 whitespace-nowrap"
+                    >
+                      {signingOut ? (
+                        <Loader2 className="h-4 w-4 animate-spin shrink-0" />
+                      ) : (
+                        <LogOut className="h-4 w-4 shrink-0" />
+                      )}
+                      <span>Logout</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
             <button
               type="button"
               onClick={handleSignOut}
               disabled={signingOut}
-              className="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 shadow-2xs transition-all hover:bg-slate-50 hover:text-slate-900 hover:border-slate-300 disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap shrink-0"
+              className="hidden sm:inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 shadow-2xs transition-all hover:bg-slate-50 hover:text-slate-900 hover:border-slate-300 disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap shrink-0"
             >
               {signingOut ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
@@ -1878,7 +2288,7 @@ export function MailboxHome({
         {/* Mobile Sidebar Backdrop */}
         {mobileSidebarOpen && (
           <div
-            className="fixed inset-0 z-40 bg-slate-900/35 lg:hidden"
+            className="fixed inset-0 z-40 bg-slate-900/40 backdrop-blur-[1px] md:hidden animate-dakbox-fade"
             onClick={() => setMobileSidebarOpen(false)}
             aria-hidden="true"
           />
@@ -1887,11 +2297,11 @@ export function MailboxHome({
         {/* Left Sidebar */}
         <aside
           aria-label="Mailbox folders"
-          className={`fixed inset-y-0 left-0 z-50 w-64 shrink-0 border-r border-slate-200 bg-white p-4 transition-transform duration-150 lg:static lg:z-auto lg:translate-x-0 lg:bg-slate-50/70 ${
-            mobileSidebarOpen ? 'translate-x-0' : '-translate-x-full'
+          className={`fixed inset-y-0 left-0 z-50 w-64 shrink-0 border-r border-slate-200 bg-white p-4 transition-transform duration-200 ease-out md:static md:z-auto md:translate-x-0 md:bg-slate-50/70 ${
+            mobileSidebarOpen ? 'translate-x-0 shadow-2xl' : '-translate-x-full'
           }`}
         >
-          <div className="flex items-center justify-between pb-4 lg:hidden">
+          <div className="flex items-center justify-between pb-4 md:hidden">
             <div className="flex items-center gap-2.5">
               <DakBoxLogo size="sm" />
               <span className="font-display text-lg font-bold text-slate-900">
@@ -2085,22 +2495,22 @@ export function MailboxHome({
         </aside>
 
         {/* Main Content Area */}
-        <main className="min-w-0 flex-1 p-4 sm:p-6">
+        <main className="min-w-0 flex-1 p-3 sm:p-6 pb-24 md:pb-6">
           <div className="h-full rounded-2xl border border-slate-200/90 bg-white shadow-sm overflow-hidden flex flex-col">
             {selectedEmail ? (
-              /* Email Detail View */
-              <div className="flex flex-1 flex-col">
-                <div className="flex items-center justify-between gap-4 border-b border-slate-200/80 bg-slate-50/50 px-5 py-3.5">
+              /* Email Detail View (full-screen on mobile < md with sticky action bar) */
+              <div className="fixed inset-0 z-40 flex flex-col bg-white overflow-y-auto md:static md:inset-auto md:z-auto md:flex-1 md:overflow-visible animate-dakbox-fade">
+                <div className="sticky top-0 z-20 flex items-center justify-between gap-2 border-b border-slate-200/80 bg-white/95 backdrop-blur-md px-3 sm:px-5 py-2.5 sm:py-3.5 md:bg-slate-50/50">
                   <button
                     type="button"
                     onClick={() => setSelectedEmailId(null)}
-                    className="inline-flex min-h-[38px] items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-1.5 text-sm font-medium text-slate-700 shadow-2xs transition-all hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap shrink-0"
+                    className="inline-flex min-h-[38px] items-center gap-1.5 sm:gap-2 rounded-xl border border-slate-200 bg-white px-3 sm:px-3.5 py-1.5 text-xs sm:text-sm font-medium text-slate-700 shadow-2xs transition-all hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap shrink-0"
                   >
                     <ArrowLeft className="h-4 w-4" />
                     <span>Back</span>
                   </button>
 
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
                     {selectedEmail.senderUid === firebaseUser.uid && (
                       <>
                         <button
@@ -2108,7 +2518,7 @@ export function MailboxHome({
                           onClick={(e) =>
                             handleStartEditEmail(e, selectedEmail)
                           }
-                          className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-1.5 text-sm font-medium text-slate-700 shadow-2xs transition-all hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap shrink-0"
+                          className="hidden md:inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-1.5 text-sm font-medium text-slate-700 shadow-2xs transition-all hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap shrink-0"
                         >
                           <Pencil className="h-3.5 w-3.5" />
                           <span>Edit</span>
@@ -2117,42 +2527,13 @@ export function MailboxHome({
                         <button
                           type="button"
                           onClick={(e) => handleRequestUnsend(e, selectedEmail)}
-                          className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-1.5 text-sm font-medium text-amber-800 shadow-2xs transition-all hover:bg-amber-100 whitespace-nowrap shrink-0"
+                          className="hidden md:inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-1.5 text-sm font-medium text-amber-800 shadow-2xs transition-all hover:bg-amber-100 whitespace-nowrap shrink-0"
                         >
                           <Undo2 className="h-3.5 w-3.5" />
                           <span>Unsend</span>
                         </button>
                       </>
                     )}
-
-                    <button
-                      type="button"
-                      disabled={movingFolderId === selectedEmail.id}
-                      onClick={() =>
-                        void handleMoveEmailFolder(
-                          selectedEmail,
-                          selectedEmail.folder === 'vault' ? 'inbox' : 'vault'
-                        )
-                      }
-                      className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-sm font-medium shadow-2xs transition-all disabled:opacity-60 whitespace-nowrap shrink-0 ${
-                        selectedEmail.folder === 'vault'
-                          ? 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 hover:text-slate-900'
-                          : 'border-emerald-200 bg-emerald-50/80 text-emerald-800 hover:bg-emerald-100'
-                      }`}
-                    >
-                      {movingFolderId === selectedEmail.id ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : selectedEmail.folder === 'vault' ? (
-                        <Inbox className="h-3.5 w-3.5" />
-                      ) : (
-                        <Lock className="h-3.5 w-3.5" />
-                      )}
-                      <span>
-                        {selectedEmail.folder === 'vault'
-                          ? 'Move to Inbox'
-                          : 'Move to Vault 🔐'}
-                      </span>
-                    </button>
 
                     <button
                       type="button"
@@ -2165,7 +2546,7 @@ export function MailboxHome({
                         setReplyFromEmail(defaultFrom);
                         handleOpenReply();
                       }}
-                      className="inline-flex min-h-[38px] items-center gap-2 rounded-xl border border-blue-200 bg-blue-50/80 px-3.5 py-1.5 text-sm font-medium text-blue-700 shadow-2xs transition-all hover:bg-blue-100 whitespace-nowrap shrink-0"
+                      className="hidden md:inline-flex min-h-[38px] items-center gap-2 rounded-xl border border-blue-200 bg-blue-50/80 px-3.5 py-1.5 text-sm font-medium text-blue-700 shadow-2xs transition-all hover:bg-blue-100 whitespace-nowrap shrink-0"
                     >
                       <Reply className="h-4 w-4" />
                       <span>Reply</span>
@@ -2179,7 +2560,7 @@ export function MailboxHome({
                           ? 'Remove star'
                           : 'Star email'
                       }
-                      className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-500 shadow-2xs transition-all hover:bg-slate-50 hover:scale-105"
+                      className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-500 shadow-2xs transition-all hover:bg-slate-50 hover:scale-105 shrink-0"
                     >
                       <Star
                         className={`h-4 w-4 ${
@@ -2192,9 +2573,46 @@ export function MailboxHome({
 
                     <button
                       type="button"
+                      disabled={movingFolderId === selectedEmail.id}
+                      onClick={() =>
+                        void handleMoveEmailFolder(
+                          selectedEmail,
+                          selectedEmail.folder === 'vault' ? 'inbox' : 'vault'
+                        )
+                      }
+                      aria-label={
+                        selectedEmail.folder === 'vault'
+                          ? 'Move to Inbox'
+                          : 'Move to Vault'
+                      }
+                      className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border px-2.5 sm:px-3.5 py-1.5 text-xs sm:text-sm font-medium shadow-2xs transition-all disabled:opacity-60 whitespace-nowrap shrink-0 ${
+                        selectedEmail.folder === 'vault'
+                          ? 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 hover:text-slate-900'
+                          : 'border-emerald-200 bg-emerald-50/80 text-emerald-800 hover:bg-emerald-100'
+                      }`}
+                    >
+                      {movingFolderId === selectedEmail.id ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : selectedEmail.folder === 'vault' ? (
+                        <Inbox className="h-3.5 w-3.5" />
+                      ) : (
+                        <Lock className="h-3.5 w-3.5" />
+                      )}
+                      <span className="sm:hidden">
+                        {selectedEmail.folder === 'vault' ? 'Inbox' : 'Vault'}
+                      </span>
+                      <span className="hidden sm:inline">
+                        {selectedEmail.folder === 'vault'
+                          ? 'Move to Inbox'
+                          : 'Move to Vault 🔐'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
                       disabled={deletingId === selectedEmail.id}
                       onClick={() => handleDeleteEmail(selectedEmail.id)}
-                      className="inline-flex min-h-[38px] items-center gap-2 rounded-xl border border-red-200 bg-red-50/70 px-3.5 py-1.5 text-sm font-medium text-red-700 transition-colors hover:bg-red-100 disabled:opacity-60 whitespace-nowrap shrink-0"
+                      className="inline-flex min-h-[38px] items-center gap-1.5 sm:gap-2 rounded-xl border border-red-200 bg-red-50/70 px-2.5 sm:px-3.5 py-1.5 text-xs sm:text-sm font-medium text-red-700 transition-colors hover:bg-red-100 disabled:opacity-60 whitespace-nowrap shrink-0"
                     >
                       {deletingId === selectedEmail.id ? (
                         <Loader2 className="h-4 w-4 animate-spin" />
@@ -2210,7 +2628,49 @@ export function MailboxHome({
                   </div>
                 </div>
 
-                <article className="flex-1 p-6 sm:p-8 space-y-6">
+                {/* Secondary Mobile Quick Actions (Reply / Edit / Unsend) */}
+                <div className="flex md:hidden items-center gap-2 border-b border-slate-100 bg-slate-50/70 px-3 py-2 overflow-x-auto">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const defaultFrom =
+                        selectedEmail.folder === 'inbox' &&
+                        userAliases.includes(selectedEmail.recipientEmail)
+                          ? selectedEmail.recipientEmail
+                          : emailAddress;
+                      setReplyFromEmail(defaultFrom);
+                      handleOpenReply();
+                    }}
+                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50/90 px-3 py-1 text-xs font-medium text-blue-700 whitespace-nowrap shrink-0"
+                  >
+                    <Reply className="h-3.5 w-3.5" />
+                    <span>Reply</span>
+                  </button>
+
+                  {selectedEmail.senderUid === firebaseUser.uid && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={(e) => handleStartEditEmail(e, selectedEmail)}
+                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-700 whitespace-nowrap shrink-0"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                        <span>Edit</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={(e) => handleRequestUnsend(e, selectedEmail)}
+                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50/90 px-3 py-1 text-xs font-medium text-amber-800 whitespace-nowrap shrink-0"
+                      >
+                        <Undo2 className="h-3.5 w-3.5" />
+                        <span>Unsend</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                <article className="flex-1 p-4 sm:p-8 space-y-5 sm:space-y-6">
                   {selectedEmail.expiresAt ? (
                     <div
                       role="status"
@@ -2411,7 +2871,7 @@ export function MailboxHome({
                       {showReactionEmojiPicker && (
                         <div
                           ref={reactionPickerRef}
-                          className="absolute bottom-11 left-0 z-30 w-[320px] max-w-[calc(100vw-3rem)] rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden"
+                          className="absolute bottom-11 left-0 z-30 w-[min(320px,calc(100vw-2rem))] rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden animate-dakbox-slide-up"
                         >
                           <EmojiPicker
                             onEmojiClick={(emojiData) => {
@@ -2422,7 +2882,7 @@ export function MailboxHome({
                               );
                             }}
                             width="100%"
-                            height={300}
+                            height={280}
                             lazyLoadEmojis
                           />
                         </div>
@@ -2611,12 +3071,12 @@ export function MailboxHome({
                             {showReplyEmojiPicker && (
                               <div
                                 ref={replyPickerRef}
-                                className="absolute bottom-[68px] left-4 z-30 w-[330px] max-w-[calc(100%-2rem)] rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden"
+                                className="absolute bottom-[68px] inset-x-2 sm:inset-x-auto sm:left-4 z-30 sm:w-[330px] rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden animate-dakbox-slide-up"
                               >
                                 <EmojiPicker
                                   onEmojiClick={handleReplyEmojiClick}
                                   width="100%"
-                                  height={300}
+                                  height={280}
                                   lazyLoadEmojis
                                 />
                               </div>
@@ -3084,16 +3544,28 @@ export function MailboxHome({
         onEmailSent={handleEmailSent}
       />
 
+      {/* Mobile Floating Compose Button (FAB) */}
+      {!selectedEmail && !composeOpen && (
+        <button
+          type="button"
+          onClick={() => setComposeOpen(true)}
+          aria-label="Compose new message"
+          className="fixed bottom-5 right-5 z-30 flex h-14 w-14 items-center justify-center rounded-full bg-blue-600 text-white shadow-lg shadow-blue-600/30 transition-transform duration-150 hover:bg-blue-700 active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 md:hidden"
+        >
+          <Plus className="h-6 w-6" />
+        </button>
+      )}
+
       {/* Burner / Anonymous Aliases (🎭) Modal */}
       {aliasesModalOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/45 p-0 sm:p-6 backdrop-blur-[1px]"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/45 p-0 sm:p-6 backdrop-blur-[2px] animate-dakbox-fade"
           role="dialog"
           aria-modal="true"
           aria-labelledby="aliases-modal-title"
         >
-          <div className="relative flex w-full max-w-lg flex-col rounded-t-2xl sm:rounded-2xl border border-slate-200 bg-white shadow-xl max-h-[90vh] overflow-hidden">
-            <div className="flex items-center justify-between gap-4 border-b border-slate-200 px-6 py-4">
+          <div className="relative flex w-full max-w-lg flex-col rounded-t-2xl sm:rounded-2xl border border-slate-200 bg-white shadow-xl max-h-[92dvh] overflow-hidden animate-dakbox-modal">
+            <div className="flex items-center justify-between gap-4 border-b border-slate-200 px-4 sm:px-6 py-4">
               <div>
                 <h2
                   id="aliases-modal-title"
@@ -3116,7 +3588,7 @@ export function MailboxHome({
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto px-6 py-5 space-y-5">
+            <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-5">
               {aliasError && (
                 <div
                   role="alert"
@@ -3273,12 +3745,12 @@ export function MailboxHome({
       {/* Secret Vault PIN Create / Unlock Modal */}
       {vaultModalMode && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-[1px]"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-[2px] animate-dakbox-fade"
           role="dialog"
           aria-modal="true"
           aria-labelledby="vault-pin-modal-title"
         >
-          <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-6 shadow-xl space-y-4">
+          <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-6 shadow-xl space-y-4 animate-dakbox-modal">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-start gap-3">
                 <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700">
@@ -3299,7 +3771,7 @@ export function MailboxHome({
                   </h2>
                   <p className="mt-1 text-xs leading-relaxed text-slate-500">
                     {vaultModalMode === 'create'
-                      ? 'Set a 4-digit PIN to protect your Secret Vault folder.'
+                      ? 'Set a 4-digit PIN (stored hashed with SHA-256) to protect your Secret Vault.'
                       : 'Enter your 4-digit PIN to view hidden Vault messages.'}
                   </p>
                 </div>
@@ -3320,7 +3792,23 @@ export function MailboxHome({
             </div>
 
             <form onSubmit={handleVaultPinSubmit} className="space-y-3.5" noValidate>
-              {vaultPinError && (
+              {vaultModalMode === 'unlock' && isVaultLockedOut && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs font-medium text-amber-950"
+                >
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                  <span>
+                    Too many wrong PIN attempts. Try again in{' '}
+                    <span className="font-mono font-bold tabular-nums">
+                      {vaultCooldownSeconds}s
+                    </span>
+                    .
+                  </span>
+                </div>
+              )}
+
+              {vaultPinError && !(vaultModalMode === 'unlock' && isVaultLockedOut) && (
                 <div
                   role="alert"
                   className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800"
@@ -3344,7 +3832,10 @@ export function MailboxHome({
                   pattern="\d{4}"
                   maxLength={4}
                   autoFocus
-                  disabled={vaultPinSaving}
+                  disabled={
+                    vaultPinSaving ||
+                    (vaultModalMode === 'unlock' && isVaultLockedOut)
+                  }
                   value={vaultPinInput}
                   onChange={(e) => {
                     const digits = e.target.value.replace(/\D/g, '').slice(0, 4);
@@ -3352,7 +3843,7 @@ export function MailboxHome({
                     if (vaultPinError) setVaultPinError(null);
                   }}
                   placeholder="••••"
-                  className="mt-1.5 block w-full min-h-[44px] rounded-xl border border-slate-300 px-4 py-2 text-center font-mono text-lg tracking-[0.5em] text-slate-900 placeholder:tracking-normal placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/15"
+                  className="mt-1.5 block w-full min-h-[44px] rounded-xl border border-slate-300 px-4 py-2 text-center font-mono text-lg tracking-[0.5em] text-slate-900 placeholder:tracking-normal placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/15 disabled:bg-slate-100"
                 />
               </div>
 
@@ -3397,19 +3888,28 @@ export function MailboxHome({
                 </button>
                 <button
                   type="submit"
-                  disabled={vaultPinSaving}
-                  className="min-h-[40px] inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-emerald-700 disabled:opacity-60"
+                  disabled={
+                    vaultPinSaving ||
+                    (vaultModalMode === 'unlock' && isVaultLockedOut)
+                  }
+                  className="min-h-[40px] inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-emerald-700 disabled:opacity-60 whitespace-nowrap"
                 >
                   {vaultPinSaving ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : vaultModalMode === 'unlock' && isVaultLockedOut ? (
+                    <span className="font-mono tabular-nums">
+                      Wait {vaultCooldownSeconds}s
+                    </span>
                   ) : (
-                    <LockOpen className="h-3.5 w-3.5" />
+                    <>
+                      <LockOpen className="h-3.5 w-3.5" />
+                      <span>
+                        {vaultModalMode === 'create'
+                          ? 'Save & Unlock Vault'
+                          : 'Unlock Vault'}
+                      </span>
+                    </>
                   )}
-                  <span>
-                    {vaultModalMode === 'create'
-                      ? 'Save & Unlock Vault'
-                      : 'Unlock Vault'}
-                  </span>
                 </button>
               </div>
             </form>
@@ -3420,13 +3920,13 @@ export function MailboxHome({
       {/* Edit Sent Email Modal */}
       {editingEmail && (
         <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/40 p-0 sm:p-6 backdrop-blur-[1px]"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/45 p-0 sm:p-6 backdrop-blur-[2px] animate-dakbox-fade"
           role="dialog"
           aria-modal="true"
           aria-labelledby="edit-email-modal-title"
         >
-          <div className="relative flex w-full max-w-2xl flex-col rounded-t-2xl sm:rounded-2xl border border-slate-200 bg-white shadow-xl max-h-[92vh]">
-            <div className="flex items-center justify-between gap-4 border-b border-slate-200 px-6 py-4">
+          <div className="relative flex w-full max-w-2xl flex-col rounded-t-2xl sm:rounded-2xl border border-slate-200 bg-white shadow-xl max-h-[92dvh] animate-dakbox-modal">
+            <div className="flex items-center justify-between gap-4 border-b border-slate-200 px-4 sm:px-6 py-4">
               <div>
                 <h2
                   id="edit-email-modal-title"
@@ -3457,7 +3957,7 @@ export function MailboxHome({
               className="relative flex flex-1 flex-col overflow-hidden"
               noValidate
             >
-              <div className="flex-1 overflow-y-auto space-y-4 px-6 py-5">
+              <div className="flex-1 overflow-y-auto space-y-4 px-4 sm:px-6 py-4 sm:py-5">
                 {editError && (
                   <div
                     role="alert"
@@ -3528,18 +4028,18 @@ export function MailboxHome({
               {showEditEmojiPicker && (
                 <div
                   ref={editPickerRef}
-                  className="absolute bottom-[74px] left-4 sm:left-6 z-30 w-[340px] max-w-[calc(100%-2rem)] rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden"
+                  className="absolute bottom-[74px] inset-x-3 sm:inset-x-auto sm:left-6 z-30 sm:w-[340px] rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden animate-dakbox-slide-up"
                 >
                   <EmojiPicker
                     onEmojiClick={handleEditEmojiClick}
                     width="100%"
-                    height={320}
+                    height={280}
                     lazyLoadEmojis
                   />
                 </div>
               )}
 
-              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-6 py-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-4 sm:px-6 py-3.5">
                 <button
                   ref={editEmojiBtnRef}
                   type="button"
@@ -3596,12 +4096,12 @@ export function MailboxHome({
       {/* Unsend Confirmation Modal */}
       {unsendTarget && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-[1px]"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-[2px] animate-dakbox-fade"
           role="dialog"
           aria-modal="true"
           aria-labelledby="unsend-modal-title"
         >
-          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl space-y-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl space-y-4 animate-dakbox-modal">
             <div className="flex items-start gap-3.5">
               <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-50 text-amber-700">
                 <Undo2 className="h-5 w-5" />
@@ -3659,19 +4159,33 @@ export function MailboxHome({
         </div>
       )}
 
+      <AccountSecurityModal
+        isOpen={securityModalOpen}
+        firebaseUser={firebaseUser}
+        emailAddress={emailAddress}
+        effectiveDisplayName={effectiveDisplayName}
+        userProfile={userProfile}
+        userProfileLoading={userProfileLoading}
+        onClose={() => setSecurityModalOpen(false)}
+        onNotify={(msg) => setToastMessage(msg)}
+        onFatalError={(err) => setFatalError(err)}
+      />
+
       {toastMessage && (
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-5 right-5 z-50 flex items-center gap-3 rounded-xl border border-emerald-200 bg-white px-4 py-3 text-sm font-medium text-slate-900 shadow-lg"
+          className="fixed bottom-24 right-4 left-4 sm:left-auto sm:right-5 md:bottom-5 z-50 flex items-center justify-between sm:justify-start gap-3 rounded-xl border border-emerald-200 bg-white px-4 py-3 text-sm font-medium text-slate-900 shadow-lg animate-dakbox-slide-up"
         >
-          <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
-          <span>{toastMessage}</span>
+          <span className="flex items-center gap-2.5 min-w-0">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+            <span className="truncate">{toastMessage}</span>
+          </span>
           <button
             type="button"
             onClick={() => setToastMessage(null)}
             aria-label="Dismiss notification"
-            className="ml-1 flex h-6 w-6 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
+            className="ml-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
           >
             <X className="h-3.5 w-3.5" />
           </button>

@@ -3,14 +3,14 @@
 ## 1. Data Invariants
 
 1. **Directory Lookup & Anti-Scraping (`user_directory/{email}`)**:
-   - Single-document `get` is permitted only for valid `@dakbox.com` document IDs so the sign-up wizard can verify handle availability, users can manage burner aliases, and senders can verify recipient existence. Only public lookup fields (`uid`, `email`, `displayName`, `isAlias`, `createdAt`) live here; private PII (`dob`, `gender`, `vaultPin`, `aliases`) is strictly excluded.
+   - Single-document `get` is permitted only for valid `@dakbox.com` document IDs so the sign-up wizard can verify handle availability, users can manage burner aliases, and senders can verify recipient existence. Only public lookup fields (`uid`, `email`, `displayName`, `isAlias`, `createdAt`) live here; private PII (`dob`, `gender`, `vaultPin`, `vaultPinHash`, `aliases`, `recoveryGmail`, `recoveryGmailVerified`, `recoveryGmailVerifiedAt`, `recoveryKeyHash`) is strictly excluded.
    - Collection `list` is strictly denied (`allow list: if false;`) to prevent directory scraping.
    - `create` requires `request.auth != null`, `request.resource.data.uid == request.auth.uid`, valid `@dakbox.com` email matching doc ID, strict schema keys, and `createdAt == request.time`.
    - `delete` is permitted ONLY when `request.auth != null && resource.data.uid == request.auth.uid` (supporting burning owned aliases).
 2. **Private User Profile Isolation (`users/{uid}`)**:
-   - `get`, `create`, and `update` are permitted ONLY when `request.auth != null && request.auth.uid == uid`, enforcing strict owner-only isolation for `firstName`, `lastName`, `dob`, `gender`, `aliases`, and `vaultPin`.
+   - `get`, `create`, and `update` are permitted ONLY when `request.auth != null && request.auth.uid == uid`, enforcing strict owner-only isolation for `firstName`, `lastName`, `dob`, `gender`, `aliases`, `vaultPin`, `vaultPinHash`, `recoveryGmail`, `recoveryGmailVerified`, `recoveryGmailVerifiedAt`, and `recoveryKeyHash`.
    - Collection `list` is strictly denied (`allow list: if false;`).
-   - `create` and `update` require core identity fields (`uid`, `email`, `displayName`) and validate optional field types, lengths, `dob` format (`YYYY-MM-DD`), `gender` length, bounded `aliases` array (<= 50 valid `@dakbox.com` strings), `vaultPin` bounds, `updatedAt == request.time`, and `uid`/`email`/`createdAt` immutability.
+   - `create` and `update` require core identity fields (`uid`, `email`, `displayName`) and validate optional field types, lengths, `dob` format (`YYYY-MM-DD`), `gender` length, bounded `aliases` array (<= 50 valid `@dakbox.com` strings), `vaultPinHash` 64-char SHA-256 hex format, `recoveryGmail` email format/bounds, `recoveryGmailVerified` boolean, `recoveryGmailVerifiedAt` timestamp (`request.time`), `recoveryKeyHash` 64-char SHA-256 hex format, `updatedAt == request.time`, and `uid`/`email`/`createdAt` immutability.
 3. **2-Document Email Ownership (`emails/{emailId}`)**:
    - Each email creates two independent copies: one for the sender (`folder: 'sent'`, `ownerUid: senderUid`) and one for the recipient (`folder: 'inbox'`, `ownerUid: recipientUid`), cross-referenced via `linkedDocId`. Owners may also move their copies into `folder: 'vault'` or back to `'inbox'`.
    - `get` and `list` are permitted ONLY when `request.auth != null && resource.data.ownerUid == request.auth.uid`.
@@ -21,6 +21,10 @@
    - Mailbox owners can update `isRead`, `isStarred`, `folder`, `readAt`, `reactions`, `expiresAt`, `updatedAt`.
    - Only `senderUid == request.auth.uid` can edit `subject`, `body`, `isEdited: true`, `editedAt: request.time`, `updatedAt` (on own copy and `linkedDocId`), or update `reactions` on `linkedDocId`.
    - Only `recipientUid == request.auth.uid` can update `isRead`, `readAt` (`request.time`), `reactions`, `expiresAt` (only once when `destructDurationSeconds != null` and `expiresAt` is not yet set), `updatedAt` on `linkedDocId`.
+5. **Write-Only Password Reset Requests (`password_reset_requests/{requestId}`)**:
+   - Unauthenticated and authenticated clients may `create` a strictly validated request document (`email`, `method` in `['recovery_key', 'recovery_gmail']`, `recoveryKeyHashAttempt` or `recoveryGmailAttempt`, `status: 'pending'`, `requestedAt: request.time`).
+   - Plaintext passwords (`newPassword`) and arbitrary shadow fields are strictly rejected via `keys().hasOnly(...)`.
+   - `read` (`get`, `list`), `update`, and `delete` are strictly denied (`if false;`) for all client callers.
 
 ## 2. The "Dirty Dozen" Adversarial Payloads
 

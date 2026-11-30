@@ -356,14 +356,14 @@ export function ComposeModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/40 p-0 sm:p-6 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/45 p-0 sm:p-6 backdrop-blur-[2px] animate-dakbox-fade"
       role="dialog"
       aria-modal="true"
       aria-labelledby="compose-modal-title"
     >
-      <div className="relative flex w-full max-w-2xl flex-col rounded-t-2xl sm:rounded-2xl border border-slate-200 bg-white shadow-xl max-h-[92vh]">
+      <div className="relative flex w-full max-w-2xl flex-col rounded-t-2xl sm:rounded-2xl border border-slate-200 bg-white shadow-xl max-h-[92dvh] animate-dakbox-modal">
         {/* Modal Header */}
-        <div className="flex items-center justify-between gap-4 border-b border-slate-200 px-6 py-4">
+        <div className="flex items-center justify-between gap-4 border-b border-slate-200 px-4 sm:px-6 py-4">
           <h2
             id="compose-modal-title"
             className="font-display text-base font-semibold text-slate-900"
@@ -387,7 +387,7 @@ export function ComposeModal({
           className="relative flex flex-1 flex-col overflow-hidden"
           noValidate
         >
-          <div className="flex-1 overflow-y-auto space-y-4 px-6 py-5">
+          <div className="flex-1 overflow-y-auto space-y-4 px-4 sm:px-6 py-4 sm:py-5">
             {error && (
               <div
                 role="alert"
@@ -523,19 +523,19 @@ export function ComposeModal({
           {showEmojiPicker && (
             <div
               ref={pickerContainerRef}
-              className="absolute bottom-[74px] left-4 sm:left-6 z-30 w-[340px] max-w-[calc(100%-2rem)] rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden"
+              className="absolute bottom-[74px] inset-x-3 sm:inset-x-auto sm:left-6 z-30 sm:w-[340px] rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden animate-dakbox-slide-up"
             >
               <EmojiPicker
                 onEmojiClick={handleEmojiClick}
                 width="100%"
-                height={320}
+                height={280}
                 lazyLoadEmojis
               />
             </div>
           )}
 
           {/* Modal Toolbar */}
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-6 py-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 border-t border-slate-200 bg-slate-50 px-4 sm:px-6 py-3.5">
             <div className="flex flex-wrap items-center gap-2">
               <button
                 ref={emojiToggleBtnRef}
@@ -544,7 +544,7 @@ export function ComposeModal({
                 onClick={() => setShowEmojiPicker((prev) => !prev)}
                 aria-label="Toggle emoji picker"
                 aria-expanded={showEmojiPicker}
-                className={`min-h-[40px] inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+                className={`min-h-[40px] inline-flex items-center gap-1.5 sm:gap-2 rounded-xl border px-3 sm:px-3.5 py-2 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
                   showEmojiPicker
                     ? 'border-blue-200 bg-blue-50 text-blue-700'
                     : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900'
@@ -562,7 +562,7 @@ export function ComposeModal({
                 }`}
               >
                 <Hourglass
-                  className={`pointer-events-none ml-3 h-4 w-4 shrink-0 ${
+                  className={`pointer-events-none ml-2.5 sm:ml-3 h-4 w-4 shrink-0 ${
                     destructDurationSeconds !== null
                       ? 'text-amber-600'
                       : 'text-slate-400'
@@ -584,7 +584,7 @@ export function ComposeModal({
                         : null
                     );
                   }}
-                  className="min-h-[38px] appearance-none bg-transparent pl-2 pr-8 py-1.5 text-sm font-medium focus:outline-none disabled:opacity-50 cursor-pointer"
+                  className="min-h-[38px] appearance-none bg-transparent pl-1.5 sm:pl-2 pr-7 sm:pr-8 py-1.5 text-xs sm:text-sm font-medium focus:outline-none disabled:opacity-50 cursor-pointer"
                 >
                   {DESTRUCT_TIMER_OPTIONS.map((option) => (
                     <option
@@ -595,23 +595,23 @@ export function ComposeModal({
                     </option>
                   ))}
                 </select>
-                <ChevronDown className="pointer-events-none absolute right-2.5 h-3.5 w-3.5 opacity-60" />
+                <ChevronDown className="pointer-events-none absolute right-2 sm:right-2.5 h-3.5 w-3.5 opacity-60" />
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 ml-auto">
               <button
                 type="button"
                 onClick={handleDiscard}
                 disabled={sending}
-                className="min-h-[40px] rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap shrink-0"
+                className="min-h-[40px] rounded-xl border border-slate-200 bg-white px-3.5 sm:px-4 py-2 text-xs sm:text-sm font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap shrink-0"
               >
                 Discard
               </button>
               <button
                 type="submit"
                 disabled={sending}
-                className="min-h-[40px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-5 py-2 text-sm font-semibold text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap shrink-0"
+                className="min-h-[40px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 sm:px-5 py-2 text-xs sm:text-sm font-semibold text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap shrink-0"
               >
                 {sending ? (
                   <>

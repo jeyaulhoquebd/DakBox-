@@ -6,10 +6,16 @@ export const FIRST_NAME_MAX_LENGTH = 40;
 export const LAST_NAME_MAX_LENGTH = 40;
 export const EMAIL_MIN_LENGTH = 12;
 export const EMAIL_MAX_LENGTH = 128;
+export const RECOVERY_GMAIL_MAX_LENGTH = 254;
+export const BRUTE_FORCE_MAX_ATTEMPTS = 5;
+export const BRUTE_FORCE_COOLDOWN_MS = 60 * 1000;
 
 // Mirrors firebase-blueprint.json & firestore.rules validation pattern
 export const USERNAME_PATTERN = /^[a-z0-9._-]+$/;
 export const DAKBOX_EMAIL_PATTERN = /^[a-z0-9._-]+@dakbox\.com$/;
+export const RECOVERY_GMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+export const RECOVERY_KEY_PATTERN = /^DAK-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/;
+export const RECOVERY_KEY_HASH_PATTERN = /^[a-f0-9]{64}$/;
 
 export const GENDER_OPTIONS = [
   'Male (পুরুষ)',
@@ -52,6 +58,11 @@ export interface UserProfile {
   gender?: GenderOption;
   aliases?: string[];
   vaultPin?: string;
+  vaultPinHash?: string;
+  recoveryGmail?: string;
+  recoveryGmailVerified?: boolean;
+  recoveryGmailVerifiedAt?: Timestamp | null;
+  recoveryKeyHash?: string;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
@@ -265,6 +276,8 @@ export interface PasswordStrengthResult {
   label: 'Weak' | 'Medium' | 'Strong';
   checks: {
     minLength: boolean;
+    hasUppercase: boolean;
+    hasLowercase: boolean;
     hasCaseMix: boolean;
     hasNumber: boolean;
     hasSymbol: boolean;
@@ -273,7 +286,9 @@ export interface PasswordStrengthResult {
 
 export function evaluatePasswordStrength(password: string): PasswordStrengthResult {
   const minLength = password.length >= 8;
-  const hasCaseMix = /[a-z]/.test(password) && /[A-Z]/.test(password);
+  const hasUppercase = /[A-Z]/.test(password);
+  const hasLowercase = /[a-z]/.test(password);
+  const hasCaseMix = hasUppercase && hasLowercase;
   const hasNumber = /\d/.test(password);
   const hasSymbol = /[^a-zA-Z0-9]/.test(password);
 
@@ -281,35 +296,91 @@ export function evaluatePasswordStrength(password: string): PasswordStrengthResu
     return {
       score: 0,
       label: 'Weak',
-      checks: { minLength, hasCaseMix, hasNumber, hasSymbol },
+      checks: {
+        minLength,
+        hasUppercase,
+        hasLowercase,
+        hasCaseMix,
+        hasNumber,
+        hasSymbol,
+      },
     };
   }
 
+  const meetsPolicy = minLength && hasUppercase && hasLowercase && hasNumber;
   const criteriaCount = [hasCaseMix, hasNumber, hasSymbol, password.length >= 12].filter(
     Boolean
   ).length;
 
-  if (!minLength || criteriaCount <= 1) {
+  if (!meetsPolicy) {
     return {
       score: 1,
       label: 'Weak',
-      checks: { minLength, hasCaseMix, hasNumber, hasSymbol },
+      checks: {
+        minLength,
+        hasUppercase,
+        hasLowercase,
+        hasCaseMix,
+        hasNumber,
+        hasSymbol,
+      },
     };
   }
 
-  if (criteriaCount === 2 && password.length < 12) {
+  if (criteriaCount <= 2 && password.length < 12) {
     return {
       score: 2,
       label: 'Medium',
-      checks: { minLength, hasCaseMix, hasNumber, hasSymbol },
+      checks: {
+        minLength,
+        hasUppercase,
+        hasLowercase,
+        hasCaseMix,
+        hasNumber,
+        hasSymbol,
+      },
     };
   }
 
   return {
     score: 3,
     label: 'Strong',
-    checks: { minLength, hasCaseMix, hasNumber, hasSymbol },
+    checks: {
+      minLength,
+      hasUppercase,
+      hasLowercase,
+      hasCaseMix,
+      hasNumber,
+      hasSymbol,
+    },
   };
+}
+
+export function isStrongPasswordValid(password: string): boolean {
+  const { checks } = evaluatePasswordStrength(password);
+  return (
+    checks.minLength &&
+    checks.hasUppercase &&
+    checks.hasLowercase &&
+    checks.hasNumber
+  );
+}
+
+export function validateStrongPassword(password: string): string | null {
+  const { checks } = evaluatePasswordStrength(password);
+  if (!checks.minLength) {
+    return 'Password must be at least 8 characters long.';
+  }
+  if (!checks.hasUppercase) {
+    return 'Password must include at least 1 uppercase letter (A-Z).';
+  }
+  if (!checks.hasLowercase) {
+    return 'Password must include at least 1 lowercase letter (a-z).';
+  }
+  if (!checks.hasNumber) {
+    return 'Password must include at least 1 number (0-9).';
+  }
+  return null;
 }
 
 export function mapFirebaseAuthError(
@@ -354,28 +425,163 @@ export function generateRandomAliasLocalPart(): string {
 
 export async function hashVaultPin(uid: string, pin: string): Promise<string> {
   const input = `${uid}:${pin}`;
-  if (typeof window !== 'undefined' && window.crypto?.subtle) {
-    const encoded = new TextEncoder().encode(input);
-    const digest = await window.crypto.subtle.digest('SHA-256', encoded);
-    return Array.from(new Uint8Array(digest))
-      .map((byte) => byte.toString(16).padStart(2, '0'))
-      .join('');
+  if (typeof window === 'undefined' || !window.crypto?.subtle) {
+    throw new Error(
+      'Web Crypto API is unavailable in this browser to hash your Secret Vault PIN.'
+    );
   }
-  // Deterministic fallback if SubtleCrypto is unavailable
-  let h1 = 0xdeadbeef ^ uid.length;
-  let h2 = 0x41c6ce57 ^ pin.length;
-  for (let i = 0; i < input.length; i += 1) {
-    const ch = input.charCodeAt(i);
-    h1 = Math.imul(h1 ^ ch, 2654435761);
-    h2 = Math.imul(h2 ^ ch, 1597334677);
-  }
-  h1 =
-    Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^
-    Math.imul(h2 ^ (h2 >>> 13), 3266489909);
-  h2 =
-    Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^
-    Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-  return `${(h2 >>> 0).toString(16).padStart(8, '0')}${(h1 >>> 0)
-    .toString(16)
-    .padStart(8, '0')}`;
+  const encoded = new TextEncoder().encode(input);
+  const digest = await window.crypto.subtle.digest('SHA-256', encoded);
+  return Array.from(new Uint8Array(digest))
+    .map((byte) => byte.toString(16).padStart(2, '0'))
+    .join('');
 }
+
+export function normalizeRecoveryGmail(rawEmail: string): string {
+  return rawEmail.trim().toLowerCase();
+}
+
+export function validateRecoveryGmail(rawEmail: string): string | null {
+  const cleaned = normalizeRecoveryGmail(rawEmail);
+  if (!cleaned) {
+    return 'Please enter a Recovery Gmail address (e.g., example@gmail.com).';
+  }
+  if (
+    cleaned.length < 5 ||
+    cleaned.length > RECOVERY_GMAIL_MAX_LENGTH ||
+    !RECOVERY_GMAIL_PATTERN.test(cleaned)
+  ) {
+    return 'Enter a valid recovery email address (e.g., example@gmail.com).';
+  }
+  if (cleaned.endsWith(DAKBOX_DOMAIN)) {
+    return 'Use an external recovery email (e.g., example@gmail.com), not a @dakbox.com address.';
+  }
+  return null;
+}
+
+const RECOVERY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+function generateRecoveryGroup(length: number): string {
+  const chars: string[] = [];
+  const maxValid = Math.floor(256 / RECOVERY_ALPHABET.length) * RECOVERY_ALPHABET.length;
+  const buf = new Uint8Array(length * 2);
+
+  while (chars.length < length) {
+    if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+      window.crypto.getRandomValues(buf);
+      for (let i = 0; i < buf.length && chars.length < length; i += 1) {
+        if (buf[i] < maxValid) {
+          chars.push(RECOVERY_ALPHABET[buf[i] % RECOVERY_ALPHABET.length]);
+        }
+      }
+    } else {
+      chars.push(
+        RECOVERY_ALPHABET[Math.floor(Math.random() * RECOVERY_ALPHABET.length)]
+      );
+    }
+  }
+
+  return chars.join('');
+}
+
+export function generateBackupRecoveryKey(): string {
+  return `DAK-${generateRecoveryGroup(4)}-${generateRecoveryGroup(4)}-${generateRecoveryGroup(4)}`;
+}
+
+export async function hashRecoveryKey(recoveryKey: string): Promise<string> {
+  const normalized = recoveryKey.trim().toUpperCase();
+  if (typeof window === 'undefined' || !window.crypto?.subtle) {
+    throw new Error(
+      'Web Crypto API is unavailable in this browser to hash your recovery key.'
+    );
+  }
+  const encoded = new TextEncoder().encode(normalized);
+  const digest = await window.crypto.subtle.digest('SHA-256', encoded);
+  return Array.from(new Uint8Array(digest))
+    .map((byte) => byte.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export function buildRecoveryBackupContent(
+  dakboxEmail: string,
+  recoveryKey: string,
+  recoveryGmail?: string
+): string {
+  const lines = [
+    'DAKBOX ACCOUNT RECOVERY BACKUP',
+    '==============================',
+    '',
+    `DakBox Address : ${dakboxEmail}`,
+    `Recovery Key   : ${recoveryKey}`,
+  ];
+  if (recoveryGmail) {
+    lines.push(`Recovery Email : ${recoveryGmail}`);
+  }
+  lines.push(
+    `Generated On   : ${new Date().toISOString()}`,
+    '',
+    'IMPORTANT:',
+    '- Keep this key in a safe, offline location (password manager or printed copy).',
+    '- DakBox stores only a SHA-256 cryptographic hash of this key.',
+    '- Anyone with this Recovery Key can verify ownership of your DakBox account.',
+    ''
+  );
+  return lines.join('\n');
+}
+
+export function downloadRecoveryBackupFile(
+  dakboxEmail: string,
+  recoveryKey: string,
+  recoveryGmail?: string
+): void {
+  const content = buildRecoveryBackupContent(
+    dakboxEmail,
+    recoveryKey,
+    recoveryGmail
+  );
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const localPart = normalizeUsernameInput(dakboxEmail) || 'account';
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = `dakbox-recovery-key-${localPart}.txt`;
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function validateFullDakBoxEmail(rawEmail: string): string | null {
+  const cleaned = rawEmail.trim().toLowerCase();
+  if (!cleaned) {
+    return 'Please enter your DakBox email address.';
+  }
+  if (!cleaned.includes('@')) {
+    return 'Enter your full DakBox email address (e.g., rahim@dakbox.com).';
+  }
+  if (
+    cleaned.length < EMAIL_MIN_LENGTH ||
+    cleaned.length > EMAIL_MAX_LENGTH ||
+    !DAKBOX_EMAIL_PATTERN.test(cleaned)
+  ) {
+    return 'Enter a valid @dakbox.com email address (e.g., rahim@dakbox.com).';
+  }
+  return null;
+}
+
+export function normalizeRecoveryKeyInput(rawKey: string): string {
+  return rawKey.trim().toUpperCase();
+}
+
+export function validateRecoveryKey(rawKey: string): string | null {
+  const normalized = normalizeRecoveryKeyInput(rawKey);
+  if (!normalized) {
+    return 'Please enter your Backup Recovery Key (e.g., DAK-XXXX-XXXX-XXXX).';
+  }
+  if (!RECOVERY_KEY_PATTERN.test(normalized)) {
+    return 'Enter a valid Recovery Key in DAK-XXXX-XXXX-XXXX format.';
+  }
+  return null;
+}
+
+

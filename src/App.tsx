@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { doc, getDoc } from 'firebase/firestore';
 import { Loader2 } from 'lucide-react';
@@ -17,6 +17,8 @@ import {
 function DakBoxShell() {
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
+  const [registrationHold, setRegistrationHold] = useState(false);
+  const registrationHoldRef = useRef(false);
   const [directoryProfile, setDirectoryProfile] =
     useState<UserDirectoryEntry | null>(null);
   const [profileLoading, setProfileLoading] = useState(false);
@@ -61,7 +63,9 @@ function DakBoxShell() {
       setAuthReady(true);
 
       if (nextUser) {
-        void loadDirectoryProfile(nextUser);
+        if (!registrationHoldRef.current) {
+          void loadDirectoryProfile(nextUser);
+        }
       } else {
         setDirectoryProfile(null);
         setProfileLoading(false);
@@ -83,10 +87,20 @@ function DakBoxShell() {
     );
   }
 
-  if (!user) {
+  if (!user || registrationHold) {
     return (
       <AuthPage
+        onRegistrationStart={() => {
+          registrationHoldRef.current = true;
+          setRegistrationHold(true);
+        }}
+        onRegistrationCancel={() => {
+          registrationHoldRef.current = false;
+          setRegistrationHold(false);
+        }}
         onRegistered={() => {
+          registrationHoldRef.current = false;
+          setRegistrationHold(false);
           if (auth.currentUser) {
             void loadDirectoryProfile(auth.currentUser);
           }

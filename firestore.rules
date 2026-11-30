@@ -67,7 +67,12 @@ service cloud.firestore {
           'createdAt',
           'updatedAt',
           'aliases',
-          'vaultPin'
+          'vaultPin',
+          'vaultPinHash',
+          'recoveryGmail',
+          'recoveryGmailVerified',
+          'recoveryGmailVerifiedAt',
+          'recoveryKeyHash'
         ])
         && data.uid is string
         && data.uid.size() >= 1
@@ -85,6 +90,11 @@ service cloud.firestore {
         && (!('gender' in data) || (data.gender is string && data.gender.size() >= 1 && data.gender.size() <= 40))
         && (!('aliases' in data) || (data.aliases is list && data.aliases.size() <= 50 && (data.aliases.size() == 0 || isValidDakBoxEmail(data.aliases[0]))))
         && (!('vaultPin' in data) || (data.vaultPin is string && data.vaultPin.size() >= 4 && data.vaultPin.size() <= 128))
+        && (!('vaultPinHash' in data) || (data.vaultPinHash is string && data.vaultPinHash.size() == 64 && data.vaultPinHash.matches('^[a-f0-9]{64}$')))
+        && (!('recoveryGmail' in data) || (data.recoveryGmail is string && data.recoveryGmail.size() >= 5 && data.recoveryGmail.size() <= 254 && data.recoveryGmail.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$')))
+        && (!('recoveryGmailVerified' in data) || data.recoveryGmailVerified is bool)
+        && (!('recoveryGmailVerifiedAt' in data) || data.recoveryGmailVerifiedAt is timestamp)
+        && (!('recoveryKeyHash' in data) || (data.recoveryKeyHash is string && data.recoveryKeyHash.size() == 64 && data.recoveryKeyHash.matches('^[a-f0-9]{64}$')))
         && (!('createdAt' in data) || data.createdAt is timestamp)
         && (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
@@ -150,6 +160,38 @@ service cloud.firestore {
         && (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
+    function isValidPasswordResetRequest(data) {
+      return data.keys().hasAll(['email', 'method', 'status', 'requestedAt'])
+        && data.keys().hasOnly([
+          'email',
+          'method',
+          'recoveryKeyHashAttempt',
+          'recoveryGmailAttempt',
+          'status',
+          'requestedAt'
+        ])
+        && isValidDakBoxEmail(data.email)
+        && data.method in ['recovery_key', 'recovery_gmail']
+        && data.status is string
+        && data.status == 'pending'
+        && data.requestedAt is timestamp
+        && (
+          (data.method == 'recovery_key'
+            && ('recoveryKeyHashAttempt' in data)
+            && !('recoveryGmailAttempt' in data)
+            && data.recoveryKeyHashAttempt is string
+            && data.recoveryKeyHashAttempt.size() == 64
+            && data.recoveryKeyHashAttempt.matches('^[a-f0-9]{64}$'))
+          || (data.method == 'recovery_gmail'
+            && ('recoveryGmailAttempt' in data)
+            && !('recoveryKeyHashAttempt' in data)
+            && data.recoveryGmailAttempt is string
+            && data.recoveryGmailAttempt.size() >= 5
+            && data.recoveryGmailAttempt.size() <= 254
+            && data.recoveryGmailAttempt.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$'))
+        );
+    }
+
     match /user_directory/{email} {
       // Allow single-document lookup on valid @dakbox.com addresses for signup availability checks and recipient verification
       allow get: if isValidDakBoxEmail(email);
@@ -183,7 +225,7 @@ service cloud.firestore {
     }
 
     match /users/{uid} {
-      // Private profile (DOB, gender, first/last name, aliases, vaultPin) readable and writable only by the owning user
+      // Private profile readable and writable only by the owning user
       allow get: if isSignedIn() && isValidId(uid) && request.auth.uid == uid;
 
       allow list: if false;
@@ -193,7 +235,8 @@ service cloud.firestore {
         && request.auth.uid == uid
         && isValidUserProfile(incoming(), uid)
         && ('createdAt' in incoming())
-        && incoming().createdAt == request.time;
+        && incoming().createdAt == request.time
+        && (!('recoveryGmailVerifiedAt' in incoming()) || incoming().recoveryGmailVerifiedAt == request.time);
 
       allow update: if isSignedIn()
         && isValidId(uid)
@@ -205,6 +248,7 @@ service cloud.firestore {
         && incoming().email == existing().email
         && (!('createdAt' in existing()) || ('createdAt' in incoming() && incoming().createdAt == existing().createdAt))
         && (!('updatedAt' in incoming()) || incoming().updatedAt == request.time)
+        && (!('recoveryGmailVerifiedAt' in incoming()) || incoming().recoveryGmailVerifiedAt == request.time || (('recoveryGmailVerifiedAt' in existing()) && incoming().recoveryGmailVerifiedAt == existing().recoveryGmailVerifiedAt))
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'firstName',
           'lastName',
@@ -213,6 +257,11 @@ service cloud.firestore {
           'gender',
           'aliases',
           'vaultPin',
+          'vaultPinHash',
+          'recoveryGmail',
+          'recoveryGmailVerified',
+          'recoveryGmailVerifiedAt',
+          'recoveryKeyHash',
           'updatedAt'
         ]);
 
@@ -313,6 +362,11 @@ service cloud.firestore {
             && existing().expiresAt is timestamp
           )
         );
+    }
+
+    match /password_reset_requests/{requestId} {
+      allow create: if isValidId(requestId) && isValidPasswordResetRequest(incoming()) && incoming().requestedAt == request.time;
+      allow read, update, delete: if false;
     }
   }
 }
