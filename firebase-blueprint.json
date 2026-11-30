@@ -1,0 +1,45 @@
+{
+  "entities": {
+    "UserDirectoryEntry": {
+      "title": "UserDirectoryEntry",
+      "description": "Registered DakBox internal webmail user profile stored in user_directory.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Full internal DakBox email address (e.g., rahim@dakbox.com).",
+          "minLength": 12,
+          "maxLength": 128,
+          "pattern": "^[a-z0-9._-]+@dakbox\\.com$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User's full display name.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the account was created."
+        }
+      },
+      "required": ["uid", "email", "displayName", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/user_directory/{emailId}": {
+      "schema": {
+        "$ref": "#/entities/UserDirectoryEntry"
+      },
+      "description": "Closed-loop DakBox user directory keyed by the user's full @dakbox.com email address."
+    }
+  }
+}

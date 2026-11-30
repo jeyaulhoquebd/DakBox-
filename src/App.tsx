@@ -1,0 +1,114 @@
+import { useEffect, useState } from 'react';
+import { onAuthStateChanged, User } from 'firebase/auth';
+import { doc, getDoc } from 'firebase/firestore';
+import { Loader2 } from 'lucide-react';
+import { auth, db } from './firebase.js';
+import { AuthPage } from './components/AuthPage';
+import { DakBoxLogo } from './components/DakBoxLogo';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { MailboxHome } from './components/MailboxHome';
+import { UserDirectoryEntry } from './utils/dakboxAuth';
+import {
+  handleFirestoreError,
+  isPermissionError,
+  OperationType,
+} from './utils/firestoreErrors';
+
+function DakBoxShell() {
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [directoryProfile, setDirectoryProfile] =
+    useState<UserDirectoryEntry | null>(null);
+  const [profileLoading, setProfileLoading] = useState(false);
+  const [fatalError, setFatalError] = useState<Error | null>(null);
+
+  if (fatalError) {
+    throw fatalError;
+  }
+
+  const loadDirectoryProfile = async (currentUser: User) => {
+    const email = currentUser.email?.toLowerCase().trim();
+    if (!email) {
+      setDirectoryProfile(null);
+      return;
+    }
+
+    setProfileLoading(true);
+    const docPath = `user_directory/${email}`;
+    try {
+      const snap = await getDoc(doc(db, 'user_directory', email));
+      if (snap.exists()) {
+        setDirectoryProfile(snap.data() as UserDirectoryEntry);
+      } else {
+        setDirectoryProfile(null);
+      }
+    } catch (error) {
+      if (isPermissionError(error)) {
+        try {
+          handleFirestoreError(error, OperationType.GET, docPath);
+        } catch (wrapped) {
+          setFatalError(wrapped as Error);
+        }
+      }
+    } finally {
+      setProfileLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+
+      if (nextUser) {
+        void loadDirectoryProfile(nextUser);
+      } else {
+        setDirectoryProfile(null);
+        setProfileLoading(false);
+      }
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center gap-4 p-6">
+        <DakBoxLogo size="lg" />
+        <div className="flex items-center gap-2 text-sm text-slate-600">
+          <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
+          <span>Initializing DakBox...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <AuthPage
+        onRegistered={() => {
+          if (auth.currentUser) {
+            void loadDirectoryProfile(auth.currentUser);
+          }
+        }}
+      />
+    );
+  }
+
+  return (
+    <MailboxHome
+      firebaseUser={user}
+      directoryProfile={directoryProfile}
+      profileLoading={profileLoading}
+      onProfileUpdated={(updated) => setDirectoryProfile(updated)}
+    />
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <DakBoxShell />
+    </ErrorBoundary>
+  );
+}

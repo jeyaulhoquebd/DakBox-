@@ -1,0 +1,8 @@
+{
+  "name": "DakBox",
+  "description": "Closed-loop internal webmail for fast text and emoji messaging between registered @dakbox.com users.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

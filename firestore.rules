@@ -1,0 +1,77 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Helper primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidDakBoxEmail(email) {
+      return email is string
+        && email.size() >= 12
+        && email.size() <= 128
+        && email.matches('^[a-z0-9._\\-]+@dakbox\\.com$');
+    }
+
+    function isValidUserDirectoryEntry(data, emailId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'createdAt'])
+        && data.uid is string
+        && data.uid.size() >= 1
+        && data.uid.size() <= 128
+        && data.uid == request.auth.uid
+        && isValidDakBoxEmail(data.email)
+        && data.email == emailId
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 80
+        && data.createdAt is timestamp;
+    }
+
+    match /user_directory/{emailId} {
+      // PII Isolation: Only the owner can read their own profile; never allow listing
+      allow get: if isSignedIn()
+        && isValidDakBoxEmail(emailId)
+        && (resource == null
+          ? request.auth.token.email == emailId
+          : existing().uid == request.auth.uid);
+
+      allow list: if false;
+
+      // Create: Authenticated user registering their own @dakbox.com email
+      allow create: if isSignedIn()
+        && isValidDakBoxEmail(emailId)
+        && request.auth.token.email == emailId
+        && isValidUserDirectoryEntry(incoming(), emailId)
+        && incoming().createdAt == request.time;
+
+      // Update: Owner can only update displayName; uid, email, and createdAt are immutable
+      allow update: if isSignedIn()
+        && isValidDakBoxEmail(emailId)
+        && resource != null
+        && isValidUserDirectoryEntry(incoming(), emailId)
+        && existing().uid == request.auth.uid
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName']);
+
+      // Delete: Users cannot delete directory entries directly
+      allow delete: if false;
+    }
+  }
+}
