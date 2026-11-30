@@ -1,5 +1,17 @@
-export type EmailFolder = 'inbox' | 'sent' | 'trash';
-export type MailboxNavFolder = 'inbox' | 'starred' | 'sent';
+export type EmailFolder = 'inbox' | 'sent' | 'trash' | 'vault';
+export type MailboxNavFolder = 'inbox' | 'starred' | 'sent' | 'vault';
+export type DestructDurationSeconds = 60 | 600 | 3600 | 86400;
+
+export const DESTRUCT_TIMER_OPTIONS: ReadonlyArray<{
+  label: string;
+  value: DestructDurationSeconds | null;
+}> = [
+  { label: 'No Timer', value: null },
+  { label: '1 Minute', value: 60 },
+  { label: '10 Minutes', value: 600 },
+  { label: '1 Hour', value: 3600 },
+  { label: '24 Hours', value: 86400 },
+];
 
 export interface DakBoxEmail {
   id: string;
@@ -16,5 +28,14 @@ export interface DakBoxEmail {
   isRead: boolean;
   isStarred: boolean;
   type?: 'user_mail';
+  linkedDocId?: string;
+  replyToId?: string;
+  quotedText?: string;
+  readAt?: Date | null;
+  reactions?: Record<string, string[]>;
+  isEdited?: boolean;
+  editedAt?: Date | null;
+  destructDurationSeconds?: DestructDurationSeconds | null;
+  expiresAt?: Date | null;
   createdAt: Date | null;
 }

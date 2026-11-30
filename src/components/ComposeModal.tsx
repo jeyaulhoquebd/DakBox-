@@ -8,8 +8,12 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import EmojiPicker, { EmojiClickData } from 'emoji-picker-react';
-import { AlertCircle, Loader2, Send, Smile, X } from 'lucide-react';
+import { AlertCircle, ChevronDown, Hourglass, Loader2, Send, Smile, X } from 'lucide-react';
 import { db } from '../firebase.js';
+import {
+  DESTRUCT_TIMER_OPTIONS,
+  DestructDurationSeconds,
+} from '../types/email';
 import {
   buildDakBoxEmail,
   DAKBOX_DOMAIN,
@@ -31,12 +35,14 @@ export interface SentEmailPayload {
   recipientName: string;
   subject: string;
   body: string;
+  destructDurationSeconds: DestructDurationSeconds | null;
 }
 
 interface ComposeModalProps {
   isOpen: boolean;
   currentUser: FirebaseUser;
   senderDisplayName: string;
+  aliases?: string[];
   onClose: () => void;
   onEmailSent: (payload: SentEmailPayload) => void;
 }
@@ -48,12 +54,17 @@ export function ComposeModal({
   isOpen,
   currentUser,
   senderDisplayName,
+  aliases = [],
   onClose,
   onEmailSent,
 }: ComposeModalProps) {
+  const primaryEmail = (currentUser.email || '').toLowerCase().trim();
+  const [fromEmail, setFromEmail] = useState(primaryEmail);
   const [recipientInput, setRecipientInput] = useState('');
   const [subject, setSubject] = useState('');
   const [body, setBody] = useState('');
+  const [destructDurationSeconds, setDestructDurationSeconds] =
+    useState<DestructDurationSeconds | null>(null);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -107,6 +118,13 @@ export function ComposeModal({
     return () => document.removeEventListener('mousedown', handlePointerDown);
   }, [showEmojiPicker]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    if (fromEmail !== primaryEmail && !aliases.includes(fromEmail)) {
+      setFromEmail(primaryEmail);
+    }
+  }, [isOpen, fromEmail, primaryEmail, aliases]);
+
   if (!isOpen) return null;
 
   const syncCursorPosition = () => {
@@ -154,6 +172,8 @@ export function ComposeModal({
     if (sending) return;
     setError(null);
     setShowEmojiPicker(false);
+    setFromEmail(primaryEmail);
+    setDestructDurationSeconds(null);
     onClose();
   };
 
@@ -230,45 +250,36 @@ export function ComposeModal({
       return;
     }
 
-    const senderEmail = (currentUser.email || '').toLowerCase().trim();
-    const effectiveSenderName = (
-      senderDisplayName ||
-      currentUser.displayName ||
-      senderEmail ||
-      'DakBox User'
-    )
-      .trim()
-      .slice(0, 80);
+    const chosenFrom =
+      fromEmail && (fromEmail === primaryEmail || aliases.includes(fromEmail))
+        ? fromEmail
+        : primaryEmail;
+    const isUsingAlias = chosenFrom !== primaryEmail;
+    const senderEmail = chosenFrom;
+    const effectiveSenderName = isUsingAlias
+      ? 'Anonymous Alias'
+      : (
+          senderDisplayName ||
+          currentUser.displayName ||
+          primaryEmail ||
+          'DakBox User'
+        )
+          .trim()
+          .slice(0, 80);
     const effectiveRecipientName = (
       recipientData.displayName || recipientEmail
     )
       .trim()
       .slice(0, 80);
 
-    const senderCopyRef = doc(collection(db, 'emails'));
-    const recipientCopyRef = doc(collection(db, 'emails'));
+    const senderDocRef = doc(collection(db, 'emails'));
+    const recipientDocRef = doc(collection(db, 'emails'));
 
     const batch = writeBatch(db);
-    batch.set(senderCopyRef, {
+    batch.set(senderDocRef, {
       ownerUid: currentUser.uid,
       folder: 'sent',
-      senderUid: currentUser.uid,
-      senderEmail,
-      senderName: effectiveSenderName,
-      recipientUid: recipientData.uid,
-      recipientEmail,
-      recipientName: effectiveRecipientName,
-      subject: cleanSubject,
-      body: cleanBody,
-      isRead: true,
-      isStarred: false,
-      type: 'user_mail',
-      createdAt: serverTimestamp(),
-    });
-
-    batch.set(recipientCopyRef, {
-      ownerUid: recipientData.uid,
-      folder: 'inbox',
+      linkedDocId: recipientDocRef.id,
       senderUid: currentUser.uid,
       senderEmail,
       senderName: effectiveSenderName,
@@ -280,6 +291,26 @@ export function ComposeModal({
       isRead: false,
       isStarred: false,
       type: 'user_mail',
+      destructDurationSeconds,
+      createdAt: serverTimestamp(),
+    });
+
+    batch.set(recipientDocRef, {
+      ownerUid: recipientData.uid,
+      folder: 'inbox',
+      linkedDocId: senderDocRef.id,
+      senderUid: currentUser.uid,
+      senderEmail,
+      senderName: effectiveSenderName,
+      recipientUid: recipientData.uid,
+      recipientEmail,
+      recipientName: effectiveRecipientName,
+      subject: cleanSubject,
+      body: cleanBody,
+      isRead: false,
+      isStarred: false,
+      type: 'user_mail',
+      destructDurationSeconds,
       createdAt: serverTimestamp(),
     });
 
@@ -300,18 +331,21 @@ export function ComposeModal({
     }
 
     onEmailSent({
-      sentId: senderCopyRef.id,
-      inboxId: recipientCopyRef.id,
+      sentId: senderDocRef.id,
+      inboxId: recipientDocRef.id,
       recipientUid: recipientData.uid,
       recipientEmail,
       recipientName: effectiveRecipientName,
       subject: cleanSubject,
       body: cleanBody,
+      destructDurationSeconds,
     });
 
     setRecipientInput('');
     setSubject('');
     setBody('');
+    setFromEmail(primaryEmail);
+    setDestructDurationSeconds(null);
     setShowEmojiPicker(false);
     setError(null);
     setSending(false);
@@ -363,6 +397,39 @@ export function ComposeModal({
                 <span>{error}</span>
               </div>
             )}
+
+            <div>
+              <label
+                htmlFor="compose-from"
+                className="block text-xs font-medium text-slate-600"
+              >
+                From
+              </label>
+              <div className="relative mt-1.5">
+                <select
+                  id="compose-from"
+                  aria-label="From address"
+                  disabled={sending}
+                  value={fromEmail}
+                  onChange={(e) => setFromEmail(e.target.value)}
+                  className={`block w-full min-h-[42px] appearance-none rounded-xl border px-3.5 pr-9 py-2 text-sm font-medium focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50 cursor-pointer ${
+                    fromEmail !== primaryEmail
+                      ? 'border-violet-300 bg-violet-50/70 text-violet-950'
+                      : 'border-slate-300 bg-white text-slate-900'
+                  }`}
+                >
+                  <option value={primaryEmail}>
+                    {(senderDisplayName || currentUser.displayName || primaryEmail).trim()} &lt;{primaryEmail}&gt;
+                  </option>
+                  {aliases.map((aliasEmail) => (
+                    <option key={aliasEmail} value={aliasEmail}>
+                      🎭 Anonymous Alias &lt;{aliasEmail}&gt;
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+              </div>
+            </div>
 
             <div>
               <label
@@ -469,7 +536,7 @@ export function ComposeModal({
 
           {/* Modal Toolbar */}
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-6 py-3.5">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 ref={emojiToggleBtnRef}
                 type="button"
@@ -486,6 +553,50 @@ export function ComposeModal({
                 <Smile className="h-4 w-4 text-orange-500" />
                 <span>Emoji</span>
               </button>
+
+              <div
+                className={`relative inline-flex min-h-[40px] items-center rounded-xl border transition-colors ${
+                  destructDurationSeconds !== null
+                    ? 'border-amber-200 bg-amber-50/90 text-amber-900'
+                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                <Hourglass
+                  className={`pointer-events-none ml-3 h-4 w-4 shrink-0 ${
+                    destructDurationSeconds !== null
+                      ? 'text-amber-600'
+                      : 'text-slate-400'
+                  }`}
+                />
+                <select
+                  aria-label="Self-destruct timer"
+                  disabled={sending}
+                  value={
+                    destructDurationSeconds === null
+                      ? ''
+                      : String(destructDurationSeconds)
+                  }
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setDestructDurationSeconds(
+                      raw
+                        ? (Number(raw) as DestructDurationSeconds)
+                        : null
+                    );
+                  }}
+                  className="min-h-[38px] appearance-none bg-transparent pl-2 pr-8 py-1.5 text-sm font-medium focus:outline-none disabled:opacity-50 cursor-pointer"
+                >
+                  {DESTRUCT_TIMER_OPTIONS.map((option) => (
+                    <option
+                      key={option.label}
+                      value={option.value === null ? '' : String(option.value)}
+                    >
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown className="pointer-events-none absolute right-2.5 h-3.5 w-3.5 opacity-60" />
+              </div>
             </div>
 
             <div className="flex items-center gap-2">

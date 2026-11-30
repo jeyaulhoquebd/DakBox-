@@ -36,7 +36,7 @@ service cloud.firestore {
 
     function isValidUserDirectoryEntry(data, emailId) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt'])
-        && data.keys().hasOnly(['uid', 'email', 'displayName', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'createdAt', 'isAlias'])
         && data.uid is string
         && data.uid.size() >= 1
         && data.uid.size() <= 128
@@ -46,6 +46,54 @@ service cloud.firestore {
         && data.displayName is string
         && data.displayName.size() >= 1
         && data.displayName.size() <= 80
+        && (!('isAlias' in data) || data.isAlias is bool)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidUserProfile(data, uidParam) {
+      return data.keys().hasAll([
+          'uid',
+          'email',
+          'firstName',
+          'lastName',
+          'displayName',
+          'dob',
+          'gender',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'email',
+          'firstName',
+          'lastName',
+          'displayName',
+          'dob',
+          'gender',
+          'createdAt',
+          'aliases',
+          'vaultPin'
+        ])
+        && data.uid is string
+        && data.uid.size() >= 1
+        && data.uid.size() <= 128
+        && data.uid == request.auth.uid
+        && data.uid == uidParam
+        && isValidDakBoxEmail(data.email)
+        && data.email == request.auth.token.email
+        && data.firstName is string
+        && data.firstName.size() >= 1
+        && data.firstName.size() <= 40
+        && data.lastName is string
+        && data.lastName.size() <= 40
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 80
+        && data.dob is string
+        && data.dob.size() == 10
+        && data.dob.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.gender in ['Male (পুরুষ)', 'Female (মহিলা)', 'Hijra (হিজড়া)']
+        && (!('aliases' in data) || (data.aliases is list && data.aliases.size() <= 50 && (data.aliases.size() == 0 || isValidDakBoxEmail(data.aliases[0]))))
+        && (!('vaultPin' in data) || (data.vaultPin is string && data.vaultPin.size() >= 4 && data.vaultPin.size() <= 128))
         && data.createdAt is timestamp;
     }
 
@@ -65,6 +113,15 @@ service cloud.firestore {
           'isRead',
           'isStarred',
           'type',
+          'linkedDocId',
+          'replyToId',
+          'quotedText',
+          'readAt',
+          'reactions',
+          'isEdited',
+          'editedAt',
+          'destructDurationSeconds',
+          'expiresAt',
           'createdAt',
           'updatedAt'
         ])
@@ -84,29 +141,37 @@ service cloud.firestore {
         && (!('recipientUid' in data) || (data.recipientUid is string && data.recipientUid.size() >= 1 && data.recipientUid.size() <= 128))
         && (!('recipientEmail' in data) || isValidDakBoxEmail(data.recipientEmail))
         && (!('recipientName' in data) || (data.recipientName is string && data.recipientName.size() >= 1 && data.recipientName.size() <= 80))
-        && (!('folder' in data) || (data.folder in ['inbox', 'sent', 'trash']))
+        && (!('folder' in data) || (data.folder in ['inbox', 'sent', 'trash', 'vault']))
         && (!('isRead' in data) || data.isRead is bool)
         && (!('isStarred' in data) || data.isStarred is bool)
         && (!('type' in data) || (data.type is string && data.type == 'user_mail'))
+        && (!('linkedDocId' in data) || (data.linkedDocId is string && data.linkedDocId.size() >= 1 && data.linkedDocId.size() <= 128))
+        && (!('replyToId' in data) || (data.replyToId is string && data.replyToId.size() >= 1 && data.replyToId.size() <= 128))
+        && (!('quotedText' in data) || (data.quotedText is string && data.quotedText.size() <= 5000))
+        && (!('readAt' in data) || data.readAt is timestamp)
+        && (!('reactions' in data) || (data.reactions is map && data.reactions.size() <= 50))
+        && (!('isEdited' in data) || data.isEdited is bool)
+        && (!('editedAt' in data) || data.editedAt is timestamp)
+        && (!('destructDurationSeconds' in data) || data.destructDurationSeconds == null || (data.destructDurationSeconds is int && data.destructDurationSeconds in [60, 600, 3600, 86400]))
+        && (!('expiresAt' in data) || data.expiresAt is timestamp)
         && (!('createdAt' in data) || data.createdAt is timestamp)
         && (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
     match /user_directory/{email} {
-      // Allow single-document lookup by authenticated users to verify recipient existence
-      allow get: if isSignedIn() && isValidDakBoxEmail(email);
+      // Allow single-document lookup on valid @dakbox.com addresses for signup availability checks and recipient verification
+      allow get: if isValidDakBoxEmail(email);
 
       // Deny listing to prevent scraping the user directory
       allow list: if false;
 
-      // Allow authenticated users to create their own directory record
+      // Allow authenticated users to create their own primary or alias directory record
       allow create: if isSignedIn()
         && isValidDakBoxEmail(email)
-        && request.auth.token.email == email
         && isValidUserDirectoryEntry(incoming(), email)
         && incoming().createdAt == request.time;
 
-      // Allow owner to update only their displayName; uid, email, and createdAt are immutable
+      // Allow owner to update only their displayName; uid, email, isAlias, and createdAt are immutable
       allow update: if isSignedIn()
         && isValidDakBoxEmail(email)
         && resource != null
@@ -115,9 +180,48 @@ service cloud.firestore {
         && incoming().uid == existing().uid
         && incoming().email == existing().email
         && incoming().createdAt == existing().createdAt
+        && (!('isAlias' in existing()) || ('isAlias' in incoming() && incoming().isAlias == existing().isAlias))
         && incoming().diff(existing()).affectedKeys().hasOnly(['displayName']);
 
-      allow delete: if false;
+      // Allow owner to delete their directory/alias entry
+      allow delete: if isSignedIn()
+        && isValidDakBoxEmail(email)
+        && resource != null
+        && existing().uid == request.auth.uid;
+    }
+
+    match /users/{uid} {
+      // Private profile (DOB, gender, first/last name, aliases, vaultPin) readable and writable only by the owning user
+      allow get: if isSignedIn() && isValidId(uid) && request.auth.uid == uid;
+
+      allow list: if false;
+
+      allow create: if isSignedIn()
+        && isValidId(uid)
+        && request.auth.uid == uid
+        && isValidUserProfile(incoming(), uid)
+        && incoming().createdAt == request.time;
+
+      allow update: if isSignedIn()
+        && isValidId(uid)
+        && request.auth.uid == uid
+        && resource != null
+        && isValidUserProfile(incoming(), uid)
+        && existing().uid == request.auth.uid
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'firstName',
+          'lastName',
+          'displayName',
+          'dob',
+          'gender',
+          'aliases',
+          'vaultPin'
+        ]);
+
+      allow delete: if isSignedIn() && isValidId(uid) && request.auth.uid == uid;
     }
 
     match /emails/{emailId} {
@@ -130,38 +234,90 @@ service cloud.firestore {
       allow list: if isSignedIn()
         && resource.data.ownerUid == request.auth.uid;
 
-      // Allow create only if senderUid matches caller, payload is valid, and recipient exists if specified
+      // Allow create only if senderUid matches caller, senderEmail is primary or owned active alias, payload is valid, and recipient exists if specified
       allow create: if isSignedIn()
         && isValidId(emailId)
         && isValidEmailMessage(incoming())
         && incoming().senderUid == request.auth.uid
+        && (!('expiresAt' in incoming()))
         && (!('createdAt' in incoming()) || incoming().createdAt == request.time)
-        && (!('senderEmail' in incoming()) || incoming().senderEmail == request.auth.token.email)
+        && (!('senderEmail' in incoming())
+          || incoming().senderEmail == request.auth.token.email
+          || (
+            isValidDakBoxEmail(incoming().senderEmail)
+            && exists(/databases/$(database)/documents/user_directory/$(incoming().senderEmail))
+            && get(/databases/$(database)/documents/user_directory/$(incoming().senderEmail)).data.uid == request.auth.uid
+          ))
         && (!('recipientEmail' in incoming()) || (
           exists(/databases/$(database)/documents/user_directory/$(incoming().recipientEmail))
           && (incoming().ownerUid == request.auth.uid
             || get(/databases/$(database)/documents/user_directory/$(incoming().recipientEmail)).data.uid == incoming().ownerUid)
         ));
 
-      // Allow owner to update only read/star/folder state; message content & ownership remain immutable
+      // Allow owner/sender/recipient scoped updates for state, reactions, read receipts, self-destruct activation, and sender edits
       allow update: if isSignedIn()
         && isValidId(emailId)
         && resource != null
         && isValidEmailMessage(incoming())
-        && existing().ownerUid == request.auth.uid
         && incoming().ownerUid == existing().ownerUid
         && incoming().senderUid == existing().senderUid
-        && incoming().subject == existing().subject
-        && incoming().body == existing().body
         && (!('createdAt' in existing()) || ('createdAt' in incoming() && incoming().createdAt == existing().createdAt))
         && (!('updatedAt' in incoming()) || incoming().updatedAt == request.time)
-        && incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'isStarred', 'folder', 'updatedAt']);
+        && (
+          (existing().ownerUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'isRead',
+              'isStarred',
+              'folder',
+              'updatedAt',
+              'readAt',
+              'reactions',
+              'expiresAt'
+            ])
+            && (!('readAt' in incoming()) || (('readAt' in existing()) && incoming().readAt == existing().readAt) || incoming().readAt == request.time)
+            && (!incoming().diff(existing()).affectedKeys().hasAny(['expiresAt']) || (existing().recipientUid == request.auth.uid && 'destructDurationSeconds' in existing() && existing().destructDurationSeconds != null && !('expiresAt' in existing()))))
+          || (existing().senderUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'subject',
+              'body',
+              'isEdited',
+              'editedAt',
+              'updatedAt'
+            ])
+            && incoming().isEdited == true
+            && incoming().editedAt == request.time)
+          || (existing().senderUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'reactions',
+              'updatedAt'
+            ]))
+          || (existing().recipientUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'isRead',
+              'readAt',
+              'reactions',
+              'expiresAt',
+              'updatedAt'
+            ])
+            && (!('readAt' in incoming()) || (('readAt' in existing()) && incoming().readAt == existing().readAt) || incoming().readAt == request.time)
+            && (!incoming().diff(existing()).affectedKeys().hasAny(['expiresAt']) || ('destructDurationSeconds' in existing() && existing().destructDurationSeconds != null && !('expiresAt' in existing()))))
+        );
 
-      // Allow owner to permanently delete their own copy
+      // Allow owner, sender (Unsend), or recipient of an active self-destructing email (auto-destruct cleanup on linkedDocId) to delete
       allow delete: if isSignedIn()
         && isValidId(emailId)
         && resource != null
-        && existing().ownerUid == request.auth.uid;
+        && (
+          existing().ownerUid == request.auth.uid
+          || existing().senderUid == request.auth.uid
+          || (
+            existing().recipientUid == request.auth.uid
+            && 'destructDurationSeconds' in existing()
+            && existing().destructDurationSeconds != null
+            && 'expiresAt' in existing()
+            && existing().expiresAt is timestamp
+          )
+        );
     }
   }
 }

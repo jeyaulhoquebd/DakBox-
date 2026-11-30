@@ -1,31 +1,52 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
   updateProfile,
 } from 'firebase/auth';
-import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
+import {
+  doc,
+  getDoc,
+  serverTimestamp,
+  writeBatch,
+} from 'firebase/firestore';
 import {
   AlertCircle,
+  ArrowLeft,
   ArrowRight,
+  Check,
   CheckCircle2,
   Eye,
   EyeOff,
   Loader2,
   Lock,
   MailCheck,
+  RefreshCw,
   ShieldCheck,
   Smile,
+  Timer,
+  Undo2,
   User,
+  X,
 } from 'lucide-react';
 import { auth, db } from '../firebase.js';
 import {
   buildDakBoxEmail,
+  buildFullDisplayName,
   DAKBOX_DOMAIN,
-  DISPLAY_NAME_MAX_LENGTH,
+  evaluatePasswordStrength,
+  FIRST_NAME_MAX_LENGTH,
+  GENDER_OPTIONS,
+  GenderOption,
+  generateUsernameCandidates,
+  LAST_NAME_MAX_LENGTH,
   mapFirebaseAuthError,
+  MONTH_OPTIONS,
   normalizeUsernameInput,
-  validateDisplayName,
+  validateDobAndAge,
+  validateFirstName,
+  validateGender,
+  validateLastName,
   validateUsername,
 } from '../utils/dakboxAuth';
 import {
@@ -36,260 +57,1010 @@ import {
 import { DakBoxLogo } from './DakBoxLogo';
 
 type AuthMode = 'login' | 'register';
+type RegisterStep = 1 | 2 | 3 | 4;
+type AddressSelection = 'suggestion0' | 'suggestion1' | 'custom';
+type AvailabilityStatus = 'idle' | 'checking' | 'available' | 'taken' | 'invalid' | 'error';
 
 interface AuthPageProps {
   onRegistered?: () => void;
 }
 
+const STEP_META: Record<RegisterStep, { label: string; title: string; subtitle: string }> = {
+  1: {
+    label: 'Name',
+    title: 'Create your DakBox Account',
+    subtitle: 'Enter your name',
+  },
+  2: {
+    label: 'Basic info',
+    title: 'Basic information',
+    subtitle: 'Enter your birthday and gender',
+  },
+  3: {
+    label: 'Address',
+    title: 'Choose your DakBox address',
+    subtitle: 'Pick a DakBox address or create your own',
+  },
+  4: {
+    label: 'Password',
+    title: 'Create a strong password',
+    subtitle: 'Create a strong password with a mix of letters, numbers, and symbols',
+  },
+};
+
+const FEATURE_HIGHLIGHTS = [
+  {
+    title: 'Emoji Reactions',
+    description:
+      'Express nuance instantly inside conversations with built-in emoji support and clutter-free text threads.',
+    icon: Smile,
+    iconBg: 'bg-amber-50 text-amber-600 border-amber-200/80',
+    spanClass: 'md:col-span-7',
+  },
+  {
+    title: 'Unsend Anytime',
+    description:
+      'Clean up mistakes fast and maintain full control over every message in your sent and inbox folders.',
+    icon: Undo2,
+    iconBg: 'bg-blue-50 text-blue-600 border-blue-200/80',
+    spanClass: 'md:col-span-5',
+  },
+  {
+    title: 'Self-Destructing Mail',
+    description:
+      'Zero permanent clutter—delete sensitive threads cleanly from your mailbox whenever a conversation wraps.',
+    icon: Timer,
+    iconBg: 'bg-rose-50 text-rose-600 border-rose-200/80',
+    spanClass: 'md:col-span-5',
+  },
+  {
+    title: 'Secret Vault',
+    description:
+      'Every mailbox copy and personal profile is isolated by strict owner-only Firestore rules—never indexed or shared.',
+    icon: Lock,
+    iconBg: 'bg-emerald-50 text-emerald-600 border-emerald-200/80',
+    spanClass: 'md:col-span-7',
+  },
+] as const;
+
 export function AuthPage({ onRegistered }: AuthPageProps) {
+  const [authModalOpen, setAuthModalOpen] = useState(false);
   const [mode, setMode] = useState<AuthMode>('register');
-  const [displayName, setDisplayName] = useState('');
-  const [username, setUsername] = useState('');
-  const [password, setPassword] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
+
+  // Login state
+  const [loginUsername, setLoginUsername] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [showLoginPassword, setShowLoginPassword] = useState(false);
+
+  // Registration Wizard state
+  const [step, setStep] = useState<RegisterStep>(1);
+
+  // Step 1: Name
+  const [firstName, setFirstName] = useState('');
+  const [lastName, setLastName] = useState('');
+
+  // Step 2: Birthday & Gender
+  const [birthMonth, setBirthMonth] = useState('');
+  const [birthDay, setBirthDay] = useState('');
+  const [birthYear, setBirthYear] = useState('');
+  const [gender, setGender] = useState<string>('');
+
+  // Step 3: DakBox Address
+  const [suggestions, setSuggestions] = useState<string[]>([]);
+  const [suggestionsLoading, setSuggestionsLoading] = useState(false);
+  const [suggestionsError, setSuggestionsError] = useState<string | null>(null);
+  const [suggestionsKey, setSuggestionsKey] = useState<string>('');
+  const [addressChoice, setAddressChoice] = useState<AddressSelection>('suggestion0');
+  const [customUsername, setCustomUsername] = useState('');
+  const [customAvailability, setCustomAvailability] =
+    useState<AvailabilityStatus>('idle');
+  const [customAvailabilityMsg, setCustomAvailabilityMsg] = useState<string | null>(
+    null
+  );
+  const [checkingStep3Next, setCheckingStep3Next] = useState(false);
+
+  // Step 4: Password
+  const [regPassword, setRegPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showRegPassword, setShowRegPassword] = useState(false);
+
+  // Submission & Errors
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [fatalError, setFatalError] = useState<Error | null>(null);
+
+  const customCheckSeqRef = useRef(0);
 
   if (fatalError) {
     throw fatalError;
   }
 
-  const normalizedLocal = normalizeUsernameInput(username);
-  const previewEmail = normalizedLocal ? buildDakBoxEmail(normalizedLocal) : '';
+  // Close auth modal on Escape when not submitting
+  useEffect(() => {
+    if (!authModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) {
+        setAuthModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [authModalOpen, submitting]);
+
+  const normalizedLoginLocal = normalizeUsernameInput(loginUsername);
+  const loginPreviewEmail = normalizedLoginLocal
+    ? buildDakBoxEmail(normalizedLoginLocal)
+    : '';
+
+  const normalizedCustomLocal = normalizeUsernameInput(customUsername);
+  const selectedUsername =
+    addressChoice === 'suggestion0'
+      ? suggestions[0] ?? ''
+      : addressChoice === 'suggestion1'
+      ? suggestions[1] ?? ''
+      : normalizedCustomLocal;
+  const selectedFullEmail = selectedUsername
+    ? buildDakBoxEmail(selectedUsername)
+    : '';
+
+  const currentIdentityKey = `${firstName.trim().toLowerCase()}|${lastName
+    .trim()
+    .toLowerCase()}|${birthYear.trim()}`;
+
+  const passwordStrength = evaluatePasswordStrength(regPassword);
+
+  const openAuthModal = (nextMode: AuthMode) => {
+    setMode(nextMode);
+    setErrorMessage(null);
+    setAuthModalOpen(true);
+  };
 
   const switchMode = (nextMode: AuthMode) => {
     setMode(nextMode);
     setErrorMessage(null);
   };
 
-  const handleUsernameChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    setUsername(e.target.value);
-    if (errorMessage) setErrorMessage(null);
+  const checkDirectoryAvailable = async (localPart: string): Promise<boolean> => {
+    const fullEmail = buildDakBoxEmail(localPart);
+    const docPath = `user_directory/${fullEmail}`;
+    try {
+      const snap = await getDoc(doc(db, 'user_directory', fullEmail));
+      return !snap.exists();
+    } catch (err) {
+      if (isPermissionError(err)) {
+        try {
+          handleFirestoreError(err, OperationType.GET, docPath);
+        } catch (wrapped) {
+          setFatalError(wrapped as Error);
+        }
+      }
+      throw err;
+    }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const loadAddressSuggestions = async (forceRefresh = false) => {
+    if (
+      !forceRefresh &&
+      suggestionsKey === currentIdentityKey &&
+      suggestions.length === 2
+    ) {
+      return;
+    }
+
+    setSuggestionsLoading(true);
+    setSuggestionsError(null);
+
+    try {
+      const candidates = generateUsernameCandidates(
+        firstName,
+        lastName,
+        birthYear
+      );
+      const available: string[] = [];
+
+      for (let i = 0; i < candidates.length && available.length < 2; i += 3) {
+        const batch = candidates.slice(i, i + 3);
+        const results = await Promise.all(
+          batch.map(async (candidate) => {
+            const isFree = await checkDirectoryAvailable(candidate);
+            return isFree ? candidate : null;
+          })
+        );
+        for (const item of results) {
+          if (item && available.length < 2) {
+            available.push(item);
+          }
+        }
+      }
+
+      if (available.length > 0) {
+        setSuggestions(available);
+        setSuggestionsKey(currentIdentityKey);
+        if (addressChoice !== 'custom') {
+          setAddressChoice('suggestion0');
+        }
+      } else {
+        setSuggestions([]);
+        setAddressChoice('custom');
+        setSuggestionsError(
+          'Could not find automatic suggestions right now. Create your own DakBox address below.'
+        );
+      }
+    } catch {
+      setSuggestionsError(
+        'Could not check available suggestions. You can create your own address or retry.'
+      );
+      if (suggestions.length === 0) {
+        setAddressChoice('custom');
+      }
+    } finally {
+      setSuggestionsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!authModalOpen || mode !== 'register' || step !== 3) return;
+    if (suggestionsKey !== currentIdentityKey || suggestions.length < 2) {
+      void loadAddressSuggestions(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authModalOpen, mode, step]);
+
+  useEffect(() => {
+    if (
+      !authModalOpen ||
+      mode !== 'register' ||
+      step !== 3 ||
+      addressChoice !== 'custom'
+    ) {
+      return;
+    }
+
+    const raw = customUsername.trim();
+    if (!raw) {
+      setCustomAvailability('idle');
+      setCustomAvailabilityMsg(null);
+      return;
+    }
+
+    const formatErr = validateUsername(raw);
+    if (formatErr) {
+      setCustomAvailability('invalid');
+      setCustomAvailabilityMsg(formatErr);
+      return;
+    }
+
+    const localPart = normalizeUsernameInput(raw);
+    const seq = ++customCheckSeqRef.current;
+    setCustomAvailability('checking');
+    setCustomAvailabilityMsg('Checking availability...');
+
+    const timer = window.setTimeout(async () => {
+      try {
+        const isFree = await checkDirectoryAvailable(localPart);
+        if (customCheckSeqRef.current !== seq) return;
+
+        if (isFree) {
+          setCustomAvailability('available');
+          setCustomAvailabilityMsg(`${buildDakBoxEmail(localPart)} is available`);
+        } else {
+          setCustomAvailability('taken');
+          setCustomAvailabilityMsg(
+            'That username is already taken. Try another.'
+          );
+        }
+      } catch {
+        if (customCheckSeqRef.current !== seq) return;
+        setCustomAvailability('error');
+        setCustomAvailabilityMsg(
+          'Unable to verify availability right now. Try again.'
+        );
+      }
+    }, 350);
+
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [customUsername, addressChoice, step, mode, authModalOpen]);
+
+  const handleStep1Next = () => {
+    const firstErr = validateFirstName(firstName);
+    if (firstErr) {
+      setErrorMessage(firstErr);
+      return;
+    }
+    const lastErr = validateLastName(lastName);
+    if (lastErr) {
+      setErrorMessage(lastErr);
+      return;
+    }
+    setErrorMessage(null);
+    setStep(2);
+  };
+
+  const handleStep2Next = () => {
+    const dobResult = validateDobAndAge(birthMonth, birthDay, birthYear);
+    if (dobResult.error) {
+      setErrorMessage(dobResult.error);
+      return;
+    }
+    const genderErr = validateGender(gender);
+    if (genderErr) {
+      setErrorMessage(genderErr);
+      return;
+    }
+    setErrorMessage(null);
+    setStep(3);
+  };
+
+  const handleStep3Next = async () => {
     setErrorMessage(null);
 
-    if (mode === 'register') {
-      const nameError = validateDisplayName(displayName);
-      if (nameError) {
-        setErrorMessage(nameError);
+    let chosenLocal = '';
+    if (addressChoice === 'custom') {
+      const formatErr = validateUsername(customUsername);
+      if (formatErr) {
+        setErrorMessage(formatErr);
         return;
       }
+      chosenLocal = normalizeUsernameInput(customUsername);
+    } else {
+      const idx = addressChoice === 'suggestion0' ? 0 : 1;
+      const suggestion = suggestions[idx];
+      if (!suggestion) {
+        setErrorMessage(
+          'Please select an available address or create your own DakBox address.'
+        );
+        return;
+      }
+      chosenLocal = suggestion;
     }
 
-    const usernameError = validateUsername(username);
-    if (usernameError) {
-      setErrorMessage(usernameError);
+    setCheckingStep3Next(true);
+    try {
+      const isFree = await checkDirectoryAvailable(chosenLocal);
+      if (!isFree) {
+        if (addressChoice === 'custom') {
+          setCustomAvailability('taken');
+          setCustomAvailabilityMsg(
+            'That username is already taken. Try another.'
+          );
+        }
+        setErrorMessage(
+          `${buildDakBoxEmail(chosenLocal)} is already taken. Please choose another address.`
+        );
+        return;
+      }
+
+      if (addressChoice === 'custom') {
+        setCustomAvailability('available');
+        setCustomAvailabilityMsg(`${buildDakBoxEmail(chosenLocal)} is available`);
+      }
+
+      setStep(4);
+    } catch {
+      setErrorMessage(
+        'Could not verify address availability. Check your connection and try again.'
+      );
+    } finally {
+      setCheckingStep3Next(false);
+    }
+  };
+
+  const handleCreateAccount = async () => {
+    setErrorMessage(null);
+
+    if (regPassword.length < 6) {
+      setErrorMessage('Use at least 6 characters for your password.');
       return;
     }
 
-    if (password.length < 6) {
-      setErrorMessage('Password must be at least 6 characters.');
+    if (regPassword !== confirmPassword) {
+      setErrorMessage("Those passwords didn't match. Try again.");
       return;
     }
 
-    const cleanUsername = normalizeUsernameInput(username);
-    const fullEmail = buildDakBoxEmail(cleanUsername);
-    const cleanDisplayName = displayName.trim();
+    const dobResult = validateDobAndAge(birthMonth, birthDay, birthYear);
+    if (dobResult.error || !dobResult.dob) {
+      setErrorMessage(dobResult.error || 'Invalid date of birth.');
+      return;
+    }
+
+    const genderErr = validateGender(gender);
+    if (genderErr) {
+      setErrorMessage(genderErr);
+      return;
+    }
+
+    const cleanFirstName = firstName.trim();
+    const cleanLastName = lastName.trim();
+    const cleanDisplayName = buildFullDisplayName(cleanFirstName, cleanLastName);
+    const fullEmail = selectedFullEmail;
+
+    if (!fullEmail) {
+      setErrorMessage('Please select a valid @dakbox.com address first.');
+      setStep(3);
+      return;
+    }
 
     setSubmitting(true);
 
     try {
-      if (mode === 'register') {
-        const userCredential = await createUserWithEmailAndPassword(
-          auth,
-          fullEmail,
-          password
-        );
+      const userCredential = await createUserWithEmailAndPassword(
+        auth,
+        fullEmail,
+        regPassword
+      );
 
-        await updateProfile(userCredential.user, {
+      await updateProfile(userCredential.user, {
+        displayName: cleanDisplayName,
+      });
+
+      const uid = userCredential.user.uid;
+      const directoryPath = `user_directory/${fullEmail}`;
+      const userProfilePath = `users/${uid}`;
+
+      try {
+        const batch = writeBatch(db);
+        // Public lookup only (NO DOB/gender or private fields)
+        batch.set(doc(db, 'user_directory', fullEmail), {
+          uid,
+          email: fullEmail,
           displayName: cleanDisplayName,
+          createdAt: serverTimestamp(),
         });
-
-        const directoryPath = `user_directory/${fullEmail}`;
-        try {
-          await setDoc(doc(db, 'user_directory', fullEmail), {
-            uid: userCredential.user.uid,
-            email: fullEmail,
-            displayName: cleanDisplayName,
-            createdAt: serverTimestamp(),
-          });
-        } catch (firestoreErr) {
-          if (isPermissionError(firestoreErr)) {
-            try {
-              handleFirestoreError(
-                firestoreErr,
-                OperationType.CREATE,
-                directoryPath
-              );
-            } catch (wrapped) {
-              setFatalError(wrapped as Error);
-              return;
-            }
+        // Private profile strictly readable/writable by users/{uid} owner
+        batch.set(doc(db, 'users', uid), {
+          uid,
+          email: fullEmail,
+          firstName: cleanFirstName,
+          lastName: cleanLastName,
+          displayName: cleanDisplayName,
+          dob: dobResult.dob,
+          gender: gender as GenderOption,
+          createdAt: serverTimestamp(),
+        });
+        await batch.commit();
+      } catch (firestoreErr) {
+        if (isPermissionError(firestoreErr)) {
+          try {
+            handleFirestoreError(
+              firestoreErr,
+              OperationType.WRITE,
+              `${directoryPath}, ${userProfilePath}`
+            );
+          } catch (wrapped) {
+            setFatalError(wrapped as Error);
+            return;
           }
-          throw firestoreErr;
         }
-
-        onRegistered?.();
-      } else {
-        await signInWithEmailAndPassword(auth, fullEmail, password);
+        throw firestoreErr;
       }
+
+      onRegistered?.();
     } catch (err) {
-      setErrorMessage(mapFirebaseAuthError(err, mode));
+      setErrorMessage(mapFirebaseAuthError(err, 'register'));
     } finally {
       setSubmitting(false);
     }
   };
 
+  const handleRegisterFormSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (step === 1) {
+      handleStep1Next();
+    } else if (step === 2) {
+      handleStep2Next();
+    } else if (step === 3) {
+      void handleStep3Next();
+    } else {
+      void handleCreateAccount();
+    }
+  };
+
+  const handleLoginSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMessage(null);
+
+    const usernameError = validateUsername(loginUsername);
+    if (usernameError) {
+      setErrorMessage(usernameError);
+      return;
+    }
+
+    if (loginPassword.length < 6) {
+      setErrorMessage('Password must be at least 6 characters.');
+      return;
+    }
+
+    const cleanUsername = normalizeUsernameInput(loginUsername);
+    const fullEmail = buildDakBoxEmail(cleanUsername);
+
+    setSubmitting(true);
+    try {
+      await signInWithEmailAndPassword(auth, fullEmail, loginPassword);
+    } catch (err) {
+      setErrorMessage(mapFirebaseAuthError(err, 'login'));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const currentYear = new Date().getFullYear();
+
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
-      <header className="w-full border-b border-slate-200/80 bg-white/90 backdrop-blur-sm">
-        <div className="mx-auto flex max-w-6xl items-center justify-between gap-8 px-6 py-4">
-          <div className="flex items-center gap-3 whitespace-nowrap shrink-0">
+    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col relative overflow-x-hidden">
+      {/* Subtle Atmospheric Gradient Backdrop */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 -z-10 bg-[radial-gradient(ellipse_80%_55%_at_15%_0%,rgba(37,99,235,0.10),transparent),radial-gradient(ellipse_70%_50%_at_85%_15%,rgba(14,165,233,0.10),transparent),radial-gradient(ellipse_60%_45%_at_50%_100%,rgba(59,130,246,0.06),transparent)]"
+      />
+
+      {/* Sticky Glassmorphic Top Navigation (3-zone contract) */}
+      <header className="sticky top-0 z-30 w-full border-b border-slate-200/75 bg-white/75 backdrop-blur-md">
+        <div className="mx-auto flex max-w-6xl items-center justify-between gap-8 px-6 py-3.5">
+          {/* Zone 1: Brand wordmark */}
+          <a
+            href="#top"
+            className="flex items-center gap-2.5 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 rounded-lg"
+          >
             <DakBoxLogo size="sm" />
             <span className="font-display text-xl font-bold tracking-tight text-slate-900">
               DakBox
             </span>
-          </div>
+          </a>
 
-          <div className="hidden sm:flex items-center gap-6 text-sm text-slate-600">
-            <span className="whitespace-nowrap shrink-0">Internal Directory</span>
-            <span aria-hidden="true" className="text-slate-300">
-              ·
-            </span>
-            <span className="font-mono text-xs text-slate-500 whitespace-nowrap shrink-0">
-              @dakbox.com
-            </span>
-          </div>
+          {/* Zone 2: Clean text nav links */}
+          <nav
+            aria-label="Primary navigation"
+            className="hidden md:flex items-center gap-7 text-sm font-medium text-slate-600"
+          >
+            <a
+              href="#features"
+              className="hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+            >
+              Features
+            </a>
+            <a
+              href="#privacy"
+              className="hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+            >
+              Privacy
+            </a>
+            <a
+              href="#workspace"
+              className="hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+            >
+              Directory
+            </a>
+          </nav>
 
-          <div className="shrink-0">
+          {/* Zone 3: Sign In + Create Account CTA */}
+          <div className="flex items-center gap-2.5 shrink-0">
             <button
               type="button"
-              onClick={() => switchMode(mode === 'login' ? 'register' : 'login')}
-              className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap shrink-0"
+              onClick={() => openAuthModal('login')}
+              className="min-h-[40px] rounded-xl border border-slate-200/90 bg-white/90 px-4 py-2 text-sm font-medium text-slate-700 transition-all hover:bg-slate-50 hover:text-slate-900 hover:border-slate-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap shrink-0"
             >
-              {mode === 'login' ? 'Create Account' : 'Sign In'}
+              Sign In
+            </button>
+            <button
+              type="button"
+              onClick={() => openAuthModal('register')}
+              className="min-h-[40px] rounded-xl bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-sm shadow-blue-600/20 transition-all hover:bg-blue-700 hover:shadow-md hover:shadow-blue-600/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap shrink-0"
+            >
+              Create Account
             </button>
           </div>
         </div>
       </header>
 
-      <main className="flex-1 flex items-center py-10 lg:py-16">
-        <div className="mx-auto w-full max-w-6xl px-6">
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-14 items-center">
-            {/* Left Editorial & Product Preview Column */}
-            <section className="lg:col-span-6 space-y-8">
-              <div className="space-y-4">
-                <div className="flex items-center gap-2 text-xs font-medium text-blue-700">
+      <main id="top" className="flex-1">
+        {/* Hero Section */}
+        <section className="mx-auto max-w-6xl px-6 pt-12 pb-16 lg:pt-20 lg:pb-24">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-stretch">
+            <div className="lg:col-span-6 flex flex-col justify-center space-y-7">
+              <div className="space-y-5">
+                <div className="flex flex-wrap items-center gap-2.5 text-xs font-medium text-blue-700">
                   <ShieldCheck className="h-4 w-4 shrink-0" />
-                  <span>Closed-loop internal webmail</span>
+                  <span>@dakbox.com internal webmail</span>
                   <span aria-hidden="true" className="text-slate-300">
                     ·
                   </span>
-                  <span className="text-slate-500">Text & emoji only</span>
+                  <span className="text-slate-600">Owner-isolated privacy</span>
                 </div>
 
-                <h1 className="font-display text-3xl sm:text-4xl lg:text-[2.75rem] font-bold tracking-tight text-slate-900 leading-[1.15] [text-wrap:balance]">
-                  Direct internal mail for your @dakbox.com workspace.
+                <h1 className="font-display text-[clamp(2.25rem,4.1vw,3.5rem)] font-bold tracking-tight text-slate-900 leading-[1.1] [text-wrap:balance]">
+                  Private, Fast &amp; Smart Messaging — Built Beyond Gmail
                 </h1>
 
-                <p className="max-w-xl text-base leading-relaxed text-slate-600">
-                  Register a single DakBox handle to exchange fast, distraction-free
-                  text and emoji messages exclusively with verified members of your
-                  internal directory.
+                <p className="max-w-xl text-base sm:text-lg leading-relaxed text-slate-600">
+                  Claim a verified @dakbox.com address in seconds. Exchange crisp
+                  text and expressive emoji messages in a closed-loop workspace built
+                  for speed, clarity, and zero tracking.
                 </p>
               </div>
 
-              {/* Crisp Single-Elevation Thread Specimen */}
-              <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-4">
-                <div className="flex items-center justify-between gap-4 border-b border-slate-100 pb-4">
+              <div className="flex flex-wrap items-center gap-3.5">
+                <button
+                  type="button"
+                  onClick={() => openAuthModal('register')}
+                  className="min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-6 py-3 text-sm font-semibold text-white shadow-md shadow-blue-600/20 transition-all hover:bg-blue-700 hover:-translate-y-0.5 hover:shadow-lg hover:shadow-blue-600/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+                >
+                  <span>Create Account</span>
+                  <ArrowRight className="h-4 w-4" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => openAuthModal('login')}
+                  className="min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white/85 backdrop-blur-sm px-6 py-3 text-sm font-semibold text-slate-800 shadow-xs transition-all hover:bg-white hover:border-slate-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+                >
+                  <span>Sign In</span>
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-1 text-xs text-slate-500">
+                <span>13+ age-verified accounts</span>
+                <span aria-hidden="true" className="text-slate-300">
+                  ·
+                </span>
+                <span>Smart @dakbox.com handle suggestions</span>
+                <span aria-hidden="true" className="text-slate-300">
+                  ·
+                </span>
+                <span>No ads or external spam</span>
+              </div>
+            </div>
+
+            {/* Right Hero Glassmorphic Inbox Preview */}
+            <div className="lg:col-span-6 flex items-stretch">
+              <div className="w-full rounded-3xl border border-white/80 bg-white/75 backdrop-blur-xl p-6 sm:p-7 shadow-xl shadow-slate-900/5 ring-1 ring-slate-200/80 flex flex-col justify-between gap-6">
+                <div className="flex items-center justify-between gap-4 border-b border-slate-200/70 pb-4">
                   <div className="flex items-center gap-3 min-w-0">
                     <DakBoxLogo size="md" />
                     <div className="min-w-0">
                       <p className="font-display text-sm font-semibold text-slate-900 truncate">
-                        Q4 Release Check-In
+                        DakBox Workspace Inbox
                       </p>
                       <p className="font-mono text-xs text-slate-500 truncate">
-                        rahim@dakbox.com to team@dakbox.com
+                        rahim@dakbox.com
                       </p>
                     </div>
                   </div>
-                  <span className="font-mono text-xs tabular-nums text-slate-400 whitespace-nowrap shrink-0">
-                    09:42 AM
+                  <span className="font-mono text-xs tabular-nums text-slate-500 whitespace-nowrap shrink-0">
+                    3 unread
                   </span>
                 </div>
 
-                <p className="text-sm leading-relaxed text-slate-700">
-                  Morning! Build verification passed on staging. Ready to ship the
-                  new emoji compose bar once everyone signs off 🚀📬
-                </p>
+                <div className="space-y-3">
+                  {/* Preview Thread Row 1 */}
+                  <div className="flex items-center gap-3.5 rounded-2xl border border-blue-100 bg-blue-50/55 p-3.5 transition-colors">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-blue-600 to-indigo-600 font-display text-xs font-bold text-white shadow-xs">
+                      AF
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="font-display text-sm font-semibold text-slate-900 truncate">
+                          Anika Farhana
+                        </p>
+                        <span className="font-mono text-[11px] tabular-nums text-blue-700 font-medium shrink-0">
+                          09:42 AM
+                        </span>
+                      </div>
+                      <p className="text-xs font-medium text-slate-800 truncate">
+                        Q4 Release Check-In 🚀
+                      </p>
+                      <p className="text-xs text-slate-500 truncate">
+                        Build verification passed on staging—ready to ship when you are!
+                      </p>
+                    </div>
+                  </div>
 
-                <div className="flex flex-wrap items-center gap-4 pt-1 text-xs text-slate-500">
+                  {/* Preview Thread Row 2 */}
+                  <div className="flex items-center gap-3.5 rounded-2xl border border-slate-200/80 bg-white/85 p-3.5">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-emerald-500 to-teal-600 font-display text-xs font-bold text-white shadow-xs">
+                      TK
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="font-display text-sm font-semibold text-slate-900 truncate">
+                          Tariq Karim
+                        </p>
+                        <span className="font-mono text-[11px] tabular-nums text-slate-400 shrink-0">
+                          Yesterday
+                        </span>
+                      </div>
+                      <p className="text-xs font-medium text-slate-800 truncate">
+                        Design review notes ✨
+                      </p>
+                      <p className="text-xs text-slate-500 truncate">
+                        Loved the cleaner typography and circular avatars in the new inbox.
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Preview Thread Row 3 */}
+                  <div className="flex items-center gap-3.5 rounded-2xl border border-slate-200/80 bg-white/85 p-3.5">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-amber-500 to-orange-600 font-display text-xs font-bold text-white shadow-xs">
+                      NS
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="font-display text-sm font-medium text-slate-800 truncate">
+                          Nadia Sultana
+                        </p>
+                        <span className="font-mono text-[11px] tabular-nums text-slate-400 shrink-0">
+                          Nov 28
+                        </span>
+                      </div>
+                      <p className="text-xs font-normal text-slate-700 truncate">
+                        Welcome to DakBox Directory 📬
+                      </p>
+                      <p className="text-xs text-slate-500 truncate">
+                        Your handle is verified and ready for instant internal messaging.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 border-t border-slate-200/70 pt-3.5 text-xs text-slate-500">
                   <span className="inline-flex items-center gap-1.5">
                     <MailCheck className="h-3.5 w-3.5 text-blue-600" />
-                    Verified internal delivery
+                    2-document ownership isolation
                   </span>
-                  <span aria-hidden="true" className="text-slate-300">
-                    ·
-                  </span>
-                  <span className="inline-flex items-center gap-1.5">
-                    <Smile className="h-3.5 w-3.5 text-orange-500" />
-                    Zero attachments or spam
+                  <span className="font-mono text-[11px] text-slate-400">
+                    @dakbox.com
                   </span>
                 </div>
               </div>
-            </section>
+            </div>
+          </div>
+        </section>
 
-            {/* Right Auth Card Column */}
-            <section className="lg:col-span-6">
-              <div className="mx-auto w-full max-w-md lg:max-w-none rounded-2xl border border-slate-200 bg-white p-7 sm:p-9 shadow-sm">
-                {/* Segmented Mode Switcher */}
-                <div
-                  role="tablist"
-                  aria-label="Authentication mode"
-                  className="grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1"
+        {/* Feature Highlights Bento Grid */}
+        <section
+          id="features"
+          className="mx-auto max-w-6xl px-6 py-14 lg:py-20 border-t border-slate-200/70"
+        >
+          <div className="max-w-2xl space-y-3">
+            <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 [text-wrap:balance]">
+              Built for focused communication, not inbox noise
+            </h2>
+            <p className="text-base text-slate-600 leading-relaxed">
+              Every detail in DakBox is tuned to keep conversations fast, expressive,
+              and strictly private between verified directory members.
+            </p>
+          </div>
+
+          <div className="mt-10 grid grid-cols-1 md:grid-cols-12 gap-5">
+            {FEATURE_HIGHLIGHTS.map((feature) => {
+              const Icon = feature.icon;
+              return (
+                <article
+                  key={feature.title}
+                  className={`${feature.spanClass} rounded-2xl border border-slate-200/80 bg-white/75 backdrop-blur-md p-6 sm:p-7 shadow-xs transition-all duration-200 hover:-translate-y-0.5 hover:border-blue-200 hover:shadow-md`}
                 >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={mode === 'login'}
-                    onClick={() => switchMode('login')}
-                    className={`min-h-[40px] rounded-lg px-4 py-2 text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
-                      mode === 'login'
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
+                  <div className="flex items-start gap-4">
+                    <div
+                      className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border ${feature.iconBg}`}
+                    >
+                      <Icon className="h-5 w-5" />
+                    </div>
+                    <div className="space-y-1.5">
+                      <h3 className="font-display text-lg font-semibold text-slate-900">
+                        {feature.title}
+                      </h3>
+                      <p className="text-sm leading-relaxed text-slate-600">
+                        {feature.description}
+                      </p>
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Privacy & Architecture Section */}
+        <section
+          id="privacy"
+          className="mx-auto max-w-6xl px-6 py-14 lg:py-20 border-t border-slate-200/70"
+        >
+          <div
+            id="workspace"
+            className="rounded-3xl border border-slate-200/80 bg-white/80 backdrop-blur-xl p-8 sm:p-10 shadow-sm grid grid-cols-1 lg:grid-cols-12 gap-8 items-center"
+          >
+            <div className="lg:col-span-7 space-y-4">
+              <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 [text-wrap:balance]">
+                Your directory identity stays public. Your personal details stay yours.
+              </h2>
+              <p className="text-sm sm:text-base leading-relaxed text-slate-600">
+                When you register, DakBox verifies handle availability without
+                exposing private details. Birthday and gender details are stored
+                exclusively inside your private user record, readable and writable
+                only by you.
+              </p>
+            </div>
+
+            <div className="lg:col-span-5 flex flex-col sm:flex-row lg:flex-col xl:flex-row items-stretch sm:items-center lg:items-stretch xl:items-center justify-end gap-3">
+              <button
+                type="button"
+                onClick={() => openAuthModal('register')}
+                className="min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-6 py-3 text-sm font-semibold text-white shadow-sm shadow-blue-600/20 transition-all hover:bg-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+              >
+                <span>Create Account</span>
+                <ArrowRight className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => openAuthModal('login')}
+                className="min-h-[46px] inline-flex items-center justify-center rounded-xl border border-slate-200 bg-white px-5 py-3 text-sm font-semibold text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+              >
+                Sign In
+              </button>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      {/* Quiet Footer */}
+      <footer className="border-t border-slate-200/80 bg-white/70 backdrop-blur-sm">
+        <div className="mx-auto flex max-w-6xl flex-col sm:flex-row items-center justify-between gap-4 px-6 py-6 text-xs text-slate-500">
+          <div className="flex items-center gap-2.5">
+            <DakBoxLogo size="sm" />
+            <span className="font-display text-sm font-semibold text-slate-900">
+              DakBox
+            </span>
+            <span aria-hidden="true" className="text-slate-300">
+              ·
+            </span>
+            <span>Closed-loop @dakbox.com webmail</span>
+          </div>
+          <div className="flex items-center gap-5">
+            <button
+              type="button"
+              onClick={() => openAuthModal('login')}
+              className="font-medium text-slate-600 hover:text-slate-900 hover:underline"
+            >
+              Sign In
+            </button>
+            <button
+              type="button"
+              onClick={() => openAuthModal('register')}
+              className="font-semibold text-blue-600 hover:text-blue-700 hover:underline"
+            >
+              Create Account
+            </button>
+          </div>
+        </div>
+      </footer>
+
+      {/* Glassmorphic Sign In / Multi-step Sign Up Modal */}
+      {authModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="dakbox-auth-modal-title"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6"
+        >
+          {/* Backdrop */}
+          <div
+            className="fixed inset-0 bg-slate-900/45 backdrop-blur-sm transition-opacity"
+            onClick={() => {
+              if (!submitting) setAuthModalOpen(false);
+            }}
+            aria-hidden="true"
+          />
+
+          {/* Modal Card */}
+          <div className="relative z-10 w-full max-w-lg max-h-[92vh] overflow-y-auto rounded-3xl border border-white/80 bg-white/95 backdrop-blur-xl p-6 sm:p-8 shadow-2xl shadow-slate-900/20 ring-1 ring-slate-200/90">
+            <div className="flex items-center justify-between gap-4 pb-5 border-b border-slate-100">
+              <div className="flex items-center gap-2.5">
+                <DakBoxLogo size="sm" />
+                <span className="font-display text-lg font-bold tracking-tight text-slate-900">
+                  DakBox
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => setAuthModalOpen(false)}
+                aria-label="Close authentication modal"
+                className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-500 transition-colors hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-blue-600"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {/* Segmented Mode Switcher */}
+            <div
+              role="tablist"
+              aria-label="Authentication mode"
+              className="mt-5 grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'login'}
+                onClick={() => switchMode('login')}
+                className={`min-h-[40px] rounded-lg px-4 py-2 text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+                  mode === 'login'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Sign In
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'register'}
+                onClick={() => switchMode('register')}
+                className={`min-h-[40px] rounded-lg px-4 py-2 text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+                  mode === 'register'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Create Account
+              </button>
+            </div>
+
+            {mode === 'register' ? (
+              <>
+                {/* Step Progress Bar */}
+                <div className="mt-6 space-y-2.5" aria-label="Registration progress">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-blue-700 tabular-nums">
+                      Step {step} of 4
+                    </span>
+                    <span className="text-slate-500">
+                      {STEP_META[step].label}
+                    </span>
+                  </div>
+                  <div
+                    className="grid grid-cols-4 gap-2"
+                    role="progressbar"
+                    aria-valuemin={1}
+                    aria-valuemax={4}
+                    aria-valuenow={step}
                   >
-                    Sign In
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={mode === 'register'}
-                    onClick={() => switchMode('register')}
-                    className={`min-h-[40px] rounded-lg px-4 py-2 text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
-                      mode === 'register'
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    Register
-                  </button>
+                    {([1, 2, 3, 4] as RegisterStep[]).map((stepNum) => {
+                      const isDone = stepNum < step;
+                      const isCurrent = stepNum === step;
+                      return (
+                        <div key={stepNum} className="space-y-1">
+                          <div
+                            className={`h-1.5 rounded-full transition-colors ${
+                              isDone || isCurrent ? 'bg-blue-600' : 'bg-slate-200'
+                            }`}
+                          />
+                          <span
+                            className={`block text-[11px] truncate ${
+                              isCurrent
+                                ? 'font-semibold text-slate-900'
+                                : isDone
+                                ? 'font-medium text-blue-700'
+                                : 'text-slate-400'
+                            }`}
+                          >
+                            {STEP_META[stepNum].label}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
 
-                <div className="mt-6">
-                  <h2 className="font-display text-2xl font-semibold tracking-tight text-slate-900">
-                    {mode === 'register'
-                      ? 'Create your DakBox address'
-                      : 'Sign in to DakBox'}
+                <div className="mt-5">
+                  <h2
+                    id="dakbox-auth-modal-title"
+                    className="font-display text-2xl font-semibold tracking-tight text-slate-900"
+                  >
+                    {STEP_META[step].title}
                   </h2>
-                  <p className="mt-1.5 text-sm text-slate-600">
-                    {mode === 'register'
-                      ? 'Your handle automatically creates your @dakbox.com mailbox and directory entry.'
-                      : 'Enter your DakBox username and password to open your mailbox.'}
+                  <p className="mt-1 text-sm text-slate-600">
+                    {STEP_META[step].subtitle}
                   </p>
                 </div>
 
@@ -303,36 +1074,622 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
                   </div>
                 )}
 
-                <form onSubmit={handleSubmit} className="mt-6 space-y-5" noValidate>
-                  {mode === 'register' && (
-                    <div>
-                      <label
-                        htmlFor="dakbox-display-name"
-                        className="block text-sm font-medium text-slate-700"
-                      >
-                        Display Name
-                      </label>
-                      <div className="relative mt-1.5">
-                        <User className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <form
+                  onSubmit={handleRegisterFormSubmit}
+                  className="mt-6 space-y-5"
+                  noValidate
+                >
+                  {/* STEP 1: Name */}
+                  {step === 1 && (
+                    <div className="space-y-4">
+                      <div>
+                        <label
+                          htmlFor="dakbox-first-name"
+                          className="block text-sm font-medium text-slate-700"
+                        >
+                          First Name <span className="text-red-600">*</span>
+                        </label>
+                        <div className="relative mt-1.5">
+                          <User className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                          <input
+                            id="dakbox-first-name"
+                            name="firstName"
+                            type="text"
+                            autoComplete="given-name"
+                            required
+                            maxLength={FIRST_NAME_MAX_LENGTH}
+                            value={firstName}
+                            onChange={(e) => {
+                              setFirstName(e.target.value);
+                              if (errorMessage) setErrorMessage(null);
+                            }}
+                            placeholder="Rahim"
+                            className="block w-full min-h-[44px] rounded-xl border border-slate-300 bg-white pl-10 pr-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="dakbox-last-name"
+                          className="block text-sm font-medium text-slate-700"
+                        >
+                          Last Name{' '}
+                          <span className="font-normal text-slate-400">
+                            (optional)
+                          </span>
+                        </label>
                         <input
-                          id="dakbox-display-name"
-                          name="displayName"
+                          id="dakbox-last-name"
+                          name="lastName"
                           type="text"
-                          autoComplete="name"
-                          required
-                          maxLength={DISPLAY_NAME_MAX_LENGTH}
-                          value={displayName}
+                          autoComplete="family-name"
+                          maxLength={LAST_NAME_MAX_LENGTH}
+                          value={lastName}
                           onChange={(e) => {
-                            setDisplayName(e.target.value);
+                            setLastName(e.target.value);
                             if (errorMessage) setErrorMessage(null);
                           }}
-                          placeholder="Rahim Uddin"
-                          className="block w-full min-h-[44px] rounded-xl border border-slate-300 bg-white pl-10 pr-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                          placeholder="Uddin"
+                          className="mt-1.5 block w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
                         />
+                      </div>
+
+                      <div className="pt-1 flex justify-end">
+                        <button
+                          type="submit"
+                          className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-6 py-2.5 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+                        >
+                          <span>Next</span>
+                          <ArrowRight className="h-4 w-4" />
+                        </button>
                       </div>
                     </div>
                   )}
 
+                  {/* STEP 2: Basic Information (Birthday & Gender) */}
+                  {step === 2 && (
+                    <div className="space-y-4">
+                      <div>
+                        <span className="block text-sm font-medium text-slate-700">
+                          Birthday
+                        </span>
+                        <div className="mt-1.5 grid grid-cols-12 gap-2.5">
+                          <div className="col-span-6 sm:col-span-5">
+                            <label htmlFor="dakbox-dob-month" className="sr-only">
+                              Month
+                            </label>
+                            <select
+                              id="dakbox-dob-month"
+                              name="birthMonth"
+                              value={birthMonth}
+                              onChange={(e) => {
+                                setBirthMonth(e.target.value);
+                                if (errorMessage) setErrorMessage(null);
+                              }}
+                              className="block w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                            >
+                              <option value="">Month</option>
+                              {MONTH_OPTIONS.map((m) => (
+                                <option key={m.value} value={String(m.value)}>
+                                  {m.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="col-span-3">
+                            <label htmlFor="dakbox-dob-day" className="sr-only">
+                              Day
+                            </label>
+                            <input
+                              id="dakbox-dob-day"
+                              name="birthDay"
+                              type="number"
+                              inputMode="numeric"
+                              min={1}
+                              max={31}
+                              value={birthDay}
+                              onChange={(e) => {
+                                setBirthDay(e.target.value);
+                                if (errorMessage) setErrorMessage(null);
+                              }}
+                              placeholder="Day"
+                              className="block w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm tabular-nums text-slate-900 placeholder:text-slate-400 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                            />
+                          </div>
+
+                          <div className="col-span-3 sm:col-span-4">
+                            <label htmlFor="dakbox-dob-year" className="sr-only">
+                              Year
+                            </label>
+                            <input
+                              id="dakbox-dob-year"
+                              name="birthYear"
+                              type="number"
+                              inputMode="numeric"
+                              min={1900}
+                              max={currentYear}
+                              value={birthYear}
+                              onChange={(e) => {
+                                setBirthYear(e.target.value);
+                                if (errorMessage) setErrorMessage(null);
+                              }}
+                              placeholder="Year"
+                              className="block w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm tabular-nums text-slate-900 placeholder:text-slate-400 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                            />
+                          </div>
+                        </div>
+                        <p className="mt-1.5 text-xs text-slate-500">
+                          You must be at least 13 years old to create a DakBox account.
+                        </p>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="dakbox-gender"
+                          className="block text-sm font-medium text-slate-700"
+                        >
+                          Gender
+                        </label>
+                        <select
+                          id="dakbox-gender"
+                          name="gender"
+                          value={gender}
+                          onChange={(e) => {
+                            setGender(e.target.value);
+                            if (errorMessage) setErrorMessage(null);
+                          }}
+                          className="mt-1.5 block w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                        >
+                          <option value="">Select gender</option>
+                          {GENDER_OPTIONS.map((option) => (
+                            <option key={option} value={option}>
+                              {option}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="pt-2 flex items-center justify-between gap-3">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setErrorMessage(null);
+                            setStep(1);
+                          }}
+                          className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+                        >
+                          <ArrowLeft className="h-4 w-4" />
+                          <span>Back</span>
+                        </button>
+
+                        <button
+                          type="submit"
+                          className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-6 py-2.5 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+                        >
+                          <span>Next</span>
+                          <ArrowRight className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* STEP 3: Choose your DakBox address */}
+                  {step === 3 && (
+                    <div className="space-y-4">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-slate-500">
+                          Available suggestions for{' '}
+                          <span className="text-slate-800">
+                            {buildFullDisplayName(firstName, lastName)}
+                          </span>
+                        </span>
+                        <button
+                          type="button"
+                          disabled={suggestionsLoading}
+                          onClick={() => void loadAddressSuggestions(true)}
+                          className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-600 hover:text-blue-700 disabled:opacity-50 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 rounded"
+                        >
+                          <RefreshCw
+                            className={`h-3.5 w-3.5 ${
+                              suggestionsLoading ? 'animate-spin' : ''
+                            }`}
+                          />
+                          <span>Refresh</span>
+                        </button>
+                      </div>
+
+                      {suggestionsLoading ? (
+                        <div className="flex items-center gap-3 rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-5 text-sm text-slate-600">
+                          <Loader2 className="h-4 w-4 animate-spin text-blue-600 shrink-0" />
+                          <span>Finding available @dakbox.com addresses...</span>
+                        </div>
+                      ) : (
+                        <div
+                          role="radiogroup"
+                          aria-label="DakBox email address options"
+                          className="space-y-2.5"
+                        >
+                          {suggestions.map((suggestion, idx) => {
+                            const choiceKey: AddressSelection =
+                              idx === 0 ? 'suggestion0' : 'suggestion1';
+                            const isSelected = addressChoice === choiceKey;
+                            const emailOption = buildDakBoxEmail(suggestion);
+                            return (
+                              <label
+                                key={emailOption}
+                                className={`flex cursor-pointer items-center gap-3 rounded-xl border px-4 py-3 text-sm transition-colors min-h-[48px] ${
+                                  isSelected
+                                    ? 'border-blue-600 bg-blue-50/50 text-slate-900'
+                                    : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50/60'
+                                }`}
+                              >
+                                <input
+                                  type="radio"
+                                  name="dakbox-address-choice"
+                                  checked={isSelected}
+                                  onChange={() => {
+                                    setAddressChoice(choiceKey);
+                                    if (errorMessage) setErrorMessage(null);
+                                  }}
+                                  className="h-4 w-4 accent-blue-600 shrink-0"
+                                />
+                                <span className="font-mono text-sm font-medium truncate">
+                                  {emailOption}
+                                </span>
+                              </label>
+                            );
+                          })}
+
+                          <label
+                            className={`flex cursor-pointer items-center gap-3 rounded-xl border px-4 py-3 text-sm transition-colors min-h-[48px] ${
+                              addressChoice === 'custom'
+                                ? 'border-blue-600 bg-blue-50/50 text-slate-900'
+                                : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50/60'
+                            }`}
+                          >
+                            <input
+                              type="radio"
+                              name="dakbox-address-choice"
+                              checked={addressChoice === 'custom'}
+                              onChange={() => {
+                                setAddressChoice('custom');
+                                if (errorMessage) setErrorMessage(null);
+                              }}
+                              className="h-4 w-4 accent-blue-600 shrink-0"
+                            />
+                            <span className="font-medium">
+                              Create your own DakBox address
+                            </span>
+                          </label>
+                        </div>
+                      )}
+
+                      {suggestionsError && (
+                        <p className="text-xs text-amber-700">{suggestionsError}</p>
+                      )}
+
+                      {addressChoice === 'custom' && (
+                        <div className="pt-1 space-y-2">
+                          <label
+                            htmlFor="dakbox-custom-username"
+                            className="block text-sm font-medium text-slate-700"
+                          >
+                            Create a DakBox address
+                          </label>
+                          <div className="flex items-stretch rounded-xl border border-slate-300 bg-white transition-colors focus-within:border-blue-600 focus-within:ring-2 focus-within:ring-blue-600/15 overflow-hidden">
+                            <input
+                              id="dakbox-custom-username"
+                              name="customUsername"
+                              type="text"
+                              autoComplete="username"
+                              autoCapitalize="none"
+                              autoCorrect="off"
+                              spellCheck={false}
+                              value={customUsername}
+                              onChange={(e) => {
+                                setCustomUsername(e.target.value);
+                                if (errorMessage) setErrorMessage(null);
+                              }}
+                              placeholder="rahim.uddin"
+                              aria-describedby="dakbox-custom-domain"
+                              className="min-w-0 flex-1 min-h-[44px] bg-transparent px-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                            />
+                            <span
+                              id="dakbox-custom-domain"
+                              className="flex items-center border-l border-slate-200 bg-slate-50 px-3.5 font-mono text-sm font-medium text-slate-600 select-none whitespace-nowrap shrink-0"
+                            >
+                              {DAKBOX_DOMAIN}
+                            </span>
+                          </div>
+
+                          {customAvailability === 'checking' && (
+                            <p className="flex items-center gap-1.5 text-xs text-slate-600">
+                              <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600 shrink-0" />
+                              <span>{customAvailabilityMsg}</span>
+                            </p>
+                          )}
+                          {customAvailability === 'available' && (
+                            <p className="flex items-center gap-1.5 text-xs font-medium text-emerald-700">
+                              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
+                              <span className="truncate">{customAvailabilityMsg}</span>
+                            </p>
+                          )}
+                          {(customAvailability === 'taken' ||
+                            customAvailability === 'invalid' ||
+                            customAvailability === 'error') && (
+                            <p className="flex items-center gap-1.5 text-xs font-medium text-red-700">
+                              <AlertCircle className="h-3.5 w-3.5 text-red-600 shrink-0" />
+                              <span>{customAvailabilityMsg}</span>
+                            </p>
+                          )}
+                          {customAvailability === 'idle' && (
+                            <p className="text-xs text-slate-500">
+                              You can use lowercase letters, numbers, dots, underscores, and hyphens.
+                            </p>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="pt-2 flex items-center justify-between gap-3">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setErrorMessage(null);
+                            setStep(2);
+                          }}
+                          className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+                        >
+                          <ArrowLeft className="h-4 w-4" />
+                          <span>Back</span>
+                        </button>
+
+                        <button
+                          type="submit"
+                          disabled={suggestionsLoading || checkingStep3Next}
+                          className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-6 py-2.5 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+                        >
+                          {checkingStep3Next ? (
+                            <>
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                              <span>Checking...</span>
+                            </>
+                          ) : (
+                            <>
+                              <span>Next</span>
+                              <ArrowRight className="h-4 w-4" />
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* STEP 4: Create a strong password */}
+                  {step === 4 && (
+                    <div className="space-y-4">
+                      <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-xs">
+                        <span className="text-slate-500 shrink-0">
+                          DakBox address
+                        </span>
+                        <span className="font-mono font-medium text-slate-900 truncate">
+                          {selectedFullEmail}
+                        </span>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="dakbox-reg-password"
+                          className="block text-sm font-medium text-slate-700"
+                        >
+                          Password
+                        </label>
+                        <div className="relative mt-1.5">
+                          <Lock className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                          <input
+                            id="dakbox-reg-password"
+                            name="password"
+                            type={showRegPassword ? 'text' : 'password'}
+                            autoComplete="new-password"
+                            required
+                            minLength={6}
+                            value={regPassword}
+                            onChange={(e) => {
+                              setRegPassword(e.target.value);
+                              if (errorMessage) setErrorMessage(null);
+                            }}
+                            placeholder="Create a strong password"
+                            className="block w-full min-h-[44px] rounded-xl border border-slate-300 bg-white pl-10 pr-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="dakbox-reg-confirm-password"
+                          className="block text-sm font-medium text-slate-700"
+                        >
+                          Confirm Password
+                        </label>
+                        <div className="relative mt-1.5">
+                          <Lock className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                          <input
+                            id="dakbox-reg-confirm-password"
+                            name="confirmPassword"
+                            type={showRegPassword ? 'text' : 'password'}
+                            autoComplete="new-password"
+                            required
+                            minLength={6}
+                            value={confirmPassword}
+                            onChange={(e) => {
+                              setConfirmPassword(e.target.value);
+                              if (errorMessage) setErrorMessage(null);
+                            }}
+                            placeholder="Re-enter your password"
+                            className="block w-full min-h-[44px] rounded-xl border border-slate-300 bg-white pl-10 pr-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Password Strength Indicator */}
+                      {regPassword.length > 0 && (
+                        <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3.5">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="text-slate-600">
+                              Password strength
+                            </span>
+                            <span
+                              className={`font-semibold ${
+                                passwordStrength.score === 3
+                                  ? 'text-emerald-700'
+                                  : passwordStrength.score === 2
+                                  ? 'text-amber-700'
+                                  : 'text-red-700'
+                              }`}
+                            >
+                              {passwordStrength.label}
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-3 gap-1.5">
+                            {[1, 2, 3].map((segment) => {
+                              const active = passwordStrength.score >= segment;
+                              const barColor =
+                                passwordStrength.score === 3
+                                  ? 'bg-emerald-600'
+                                  : passwordStrength.score === 2
+                                  ? 'bg-amber-500'
+                                  : 'bg-red-500';
+                              return (
+                                <div
+                                  key={segment}
+                                  className={`h-1.5 rounded-full transition-colors ${
+                                    active ? barColor : 'bg-slate-200'
+                                  }`}
+                                />
+                              );
+                            })}
+                          </div>
+                          <div className="grid grid-cols-2 gap-x-3 gap-y-1 pt-1 text-[11px]">
+                            <span
+                              className={`inline-flex items-center gap-1 ${
+                                passwordStrength.checks.minLength
+                                  ? 'text-emerald-700'
+                                  : 'text-slate-500'
+                              }`}
+                            >
+                              <Check className="h-3 w-3 shrink-0" />
+                              8+ characters
+                            </span>
+                            <span
+                              className={`inline-flex items-center gap-1 ${
+                                passwordStrength.checks.hasCaseMix
+                                  ? 'text-emerald-700'
+                                  : 'text-slate-500'
+                              }`}
+                            >
+                              <Check className="h-3 w-3 shrink-0" />
+                              Upper &amp; lowercase
+                            </span>
+                            <span
+                              className={`inline-flex items-center gap-1 ${
+                                passwordStrength.checks.hasNumber
+                                  ? 'text-emerald-700'
+                                  : 'text-slate-500'
+                              }`}
+                            >
+                              <Check className="h-3 w-3 shrink-0" />
+                              Number
+                            </span>
+                            <span
+                              className={`inline-flex items-center gap-1 ${
+                                passwordStrength.checks.hasSymbol
+                                  ? 'text-emerald-700'
+                                  : 'text-slate-500'
+                              }`}
+                            >
+                              <Check className="h-3 w-3 shrink-0" />
+                              Symbol
+                            </span>
+                          </div>
+                        </div>
+                      )}
+
+                      <label className="inline-flex cursor-pointer items-center gap-2.5 text-sm text-slate-700 select-none">
+                        <input
+                          type="checkbox"
+                          checked={showRegPassword}
+                          onChange={(e) => setShowRegPassword(e.target.checked)}
+                          className="h-4 w-4 rounded border-slate-300 accent-blue-600"
+                        />
+                        <span>Show password</span>
+                      </label>
+
+                      <div className="pt-2 flex items-center justify-between gap-3">
+                        <button
+                          type="button"
+                          disabled={submitting}
+                          onClick={() => {
+                            setErrorMessage(null);
+                            setStep(3);
+                          }}
+                          className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+                        >
+                          <ArrowLeft className="h-4 w-4" />
+                          <span>Back</span>
+                        </button>
+
+                        <button
+                          type="submit"
+                          disabled={submitting}
+                          className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-6 py-2.5 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+                        >
+                          {submitting ? (
+                            <>
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                              <span>Creating account...</span>
+                            </>
+                          ) : (
+                            <>
+                              <span>Create Account</span>
+                              <ArrowRight className="h-4 w-4" />
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </form>
+              </>
+            ) : (
+              <>
+                <div className="mt-6">
+                  <h2
+                    id="dakbox-auth-modal-title"
+                    className="font-display text-2xl font-semibold tracking-tight text-slate-900"
+                  >
+                    Sign in to DakBox
+                  </h2>
+                  <p className="mt-1.5 text-sm text-slate-600">
+                    Enter your DakBox username and password to open your mailbox.
+                  </p>
+                </div>
+
+                {errorMessage && (
+                  <div
+                    role="alert"
+                    className="mt-5 flex items-start gap-3 rounded-xl border border-red-200 bg-red-50/90 p-3.5 text-sm text-red-800"
+                  >
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+                    <span className="leading-relaxed">{errorMessage}</span>
+                  </div>
+                )}
+
+                <form
+                  onSubmit={handleLoginSubmit}
+                  className="mt-6 space-y-5"
+                  noValidate
+                >
                   <div>
                     <label
                       htmlFor="dakbox-username"
@@ -350,8 +1707,11 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
                         autoCorrect="off"
                         spellCheck={false}
                         required
-                        value={username}
-                        onChange={handleUsernameChange}
+                        value={loginUsername}
+                        onChange={(e) => {
+                          setLoginUsername(e.target.value);
+                          if (errorMessage) setErrorMessage(null);
+                        }}
                         placeholder="rahim"
                         aria-describedby="dakbox-domain-suffix"
                         className="min-w-0 flex-1 min-h-[44px] bg-transparent px-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none"
@@ -363,17 +1723,17 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
                         {DAKBOX_DOMAIN}
                       </span>
                     </div>
-                    {previewEmail ? (
+                    {loginPreviewEmail ? (
                       <p className="mt-1.5 flex items-center gap-1.5 text-xs text-slate-500">
                         <CheckCircle2 className="h-3.5 w-3.5 text-blue-600 shrink-0" />
                         <span>Address:</span>
                         <span className="font-mono font-medium text-slate-700 truncate">
-                          {previewEmail}
+                          {loginPreviewEmail}
                         </span>
                       </p>
                     ) : (
                       <p className="mt-1.5 text-xs text-slate-500">
-                        Allowed characters: lowercase letters, numbers, dots, underscores, hyphens.
+                        Enter your DakBox handle without external domains.
                       </p>
                     )}
                   </div>
@@ -390,31 +1750,27 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
                       <input
                         id="dakbox-password"
                         name="password"
-                        type={showPassword ? 'text' : 'password'}
-                        autoComplete={
-                          mode === 'register' ? 'new-password' : 'current-password'
-                        }
+                        type={showLoginPassword ? 'text' : 'password'}
+                        autoComplete="current-password"
                         required
                         minLength={6}
-                        value={password}
+                        value={loginPassword}
                         onChange={(e) => {
-                          setPassword(e.target.value);
+                          setLoginPassword(e.target.value);
                           if (errorMessage) setErrorMessage(null);
                         }}
-                        placeholder={
-                          mode === 'register'
-                            ? 'At least 6 characters'
-                            : 'Enter your password'
-                        }
+                        placeholder="Enter your password"
                         className="block w-full min-h-[44px] rounded-xl border border-slate-300 bg-white pl-10 pr-11 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
                       />
                       <button
                         type="button"
-                        onClick={() => setShowPassword((prev) => !prev)}
-                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                        onClick={() => setShowLoginPassword((prev) => !prev)}
+                        aria-label={
+                          showLoginPassword ? 'Hide password' : 'Show password'
+                        }
                         className="absolute right-2 top-1/2 -translate-y-1/2 flex h-9 w-9 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-2 focus-visible:outline-blue-600"
                       >
-                        {showPassword ? (
+                        {showLoginPassword ? (
                           <EyeOff className="h-4 w-4" />
                         ) : (
                           <Eye className="h-4 w-4" />
@@ -431,55 +1787,47 @@ export function AuthPage({ onRegistered }: AuthPageProps) {
                     {submitting ? (
                       <>
                         <Loader2 className="h-4 w-4 animate-spin" />
-                        <span>
-                          {mode === 'register'
-                            ? 'Creating account...'
-                            : 'Signing in...'}
-                        </span>
+                        <span>Signing in...</span>
                       </>
                     ) : (
                       <>
-                        <span>
-                          {mode === 'register'
-                            ? 'Create DakBox Account'
-                            : 'Sign In to DakBox'}
-                        </span>
+                        <span>Sign In to DakBox</span>
                         <ArrowRight className="h-4 w-4" />
                       </>
                     )}
                   </button>
                 </form>
+              </>
+            )}
 
-                <div className="mt-6 border-t border-slate-100 pt-5 text-center text-sm text-slate-600">
-                  {mode === 'register' ? (
-                    <span>
-                      Already have a DakBox address?{' '}
-                      <button
-                        type="button"
-                        onClick={() => switchMode('login')}
-                        className="font-semibold text-blue-600 hover:text-blue-700 hover:underline focus-visible:outline-2 focus-visible:outline-blue-600"
-                      >
-                        Sign in
-                      </button>
-                    </span>
-                  ) : (
-                    <span>
-                      New to DakBox?{' '}
-                      <button
-                        type="button"
-                        onClick={() => switchMode('register')}
-                        className="font-semibold text-blue-600 hover:text-blue-700 hover:underline focus-visible:outline-2 focus-visible:outline-blue-600"
-                      >
-                        Register an account
-                      </button>
-                    </span>
-                  )}
-                </div>
-              </div>
-            </section>
+            <div className="mt-6 border-t border-slate-100 pt-5 text-center text-sm text-slate-600">
+              {mode === 'register' ? (
+                <span>
+                  Already have a DakBox address?{' '}
+                  <button
+                    type="button"
+                    onClick={() => switchMode('login')}
+                    className="font-semibold text-blue-600 hover:text-blue-700 hover:underline focus-visible:outline-2 focus-visible:outline-blue-600"
+                  >
+                    Sign in
+                  </button>
+                </span>
+              ) : (
+                <span>
+                  New to DakBox?{' '}
+                  <button
+                    type="button"
+                    onClick={() => switchMode('register')}
+                    className="font-semibold text-blue-600 hover:text-blue-700 hover:underline focus-visible:outline-2 focus-visible:outline-blue-600"
+                  >
+                    Create an account
+                  </button>
+                </span>
+              )}
+            </div>
           </div>
         </div>
-      </main>
+      )}
     </div>
   );
 }
