@@ -146,6 +146,9 @@ service cloud.firestore {
           'reactions',
           'isEdited',
           'editedAt',
+          'proofHash',
+          'originalSnapshot',
+          'editHistory',
           'destructDurationSeconds',
           'expiresAt',
           'createdAt',
@@ -179,6 +182,38 @@ service cloud.firestore {
         && (!('reactions' in data) || (data.reactions is map && data.reactions.size() <= 50))
         && (!('isEdited' in data) || data.isEdited is bool)
         && (!('editedAt' in data) || data.editedAt is timestamp)
+        && (!('proofHash' in data) || (data.proofHash is string && data.proofHash.size() == 26 && data.proofHash.matches('^DAK-PROOF-[A-F0-9]{16}$')))
+        && (!('originalSnapshot' in data) || (
+          data.originalSnapshot is map
+          && data.originalSnapshot.keys().hasAll(['subject', 'body', 'sentAt'])
+          && data.originalSnapshot.keys().hasOnly(['subject', 'body', 'sentAt'])
+          && data.originalSnapshot.subject is string
+          && data.originalSnapshot.subject.size() <= 200
+          && data.originalSnapshot.body is string
+          && data.originalSnapshot.body.size() >= 1
+          && data.originalSnapshot.body.size() <= 10000
+          && data.originalSnapshot.sentAt is int
+          && data.originalSnapshot.sentAt > 0
+        ))
+        && (!('editHistory' in data) || (
+          data.editHistory is list
+          && data.editHistory.size() <= 50
+          && (
+            data.editHistory.size() == 0
+            || (
+              data.editHistory[0] is map
+              && data.editHistory[0].keys().hasAll(['subject', 'body', 'editedAt'])
+              && data.editHistory[0].keys().hasOnly(['subject', 'body', 'editedAt'])
+              && data.editHistory[0].subject is string
+              && data.editHistory[0].subject.size() <= 200
+              && data.editHistory[0].body is string
+              && data.editHistory[0].body.size() >= 1
+              && data.editHistory[0].body.size() <= 10000
+              && data.editHistory[0].editedAt is int
+              && data.editHistory[0].editedAt > 0
+            )
+          )
+        ))
         && (!('destructDurationSeconds' in data) || data.destructDurationSeconds == null || (data.destructDurationSeconds is int && data.destructDurationSeconds in [60, 600, 3600, 86400]))
         && (!('expiresAt' in data) || data.expiresAt is timestamp)
         && (!('createdAt' in data) || data.createdAt is timestamp)
@@ -303,11 +338,15 @@ service cloud.firestore {
       allow list: if isSignedIn()
         && resource.data.ownerUid == request.auth.uid;
 
-      // Allow create only if senderUid matches caller, senderEmail is primary or owned active alias, type is user_mail, reserved system sender is blocked, and recipient exists if specified
+      // Allow create only if senderUid matches caller, tamper-proof snapshot & proofHash are initialized, senderEmail is owned, type is user_mail, and recipient exists
       allow create: if isSignedIn()
         && isValidId(emailId)
         && isValidEmailMessage(incoming())
         && incoming().senderUid == request.auth.uid
+        && ('proofHash' in incoming())
+        && ('originalSnapshot' in incoming())
+        && ('editHistory' in incoming())
+        && incoming().editHistory.size() == 0
         && (!('type' in incoming()) || incoming().type == 'user_mail')
         && (!('expiresAt' in incoming()))
         && (!('previousFolder' in incoming()) || incoming().previousFolder == null)
@@ -330,11 +369,18 @@ service cloud.firestore {
             || get(/databases/$(database)/documents/user_directory/$(incoming().recipientEmail)).data.uid == incoming().ownerUid)
         ));
 
-      // Allow owner/sender/recipient scoped updates for state, trash/restore, reactions, read receipts, self-destruct activation, and sender edits
+      // Enforce immutability of originalSnapshot, proofHash, senderUid, recipientUid, senderEmail, ownerUid, type, createdAt
       allow update: if isSignedIn()
         && isValidId(emailId)
         && resource != null
         && isValidEmailMessage(incoming())
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'originalSnapshot',
+          'proofHash',
+          'senderUid',
+          'recipientUid',
+          'senderEmail'
+        ])
         && incoming().ownerUid == existing().ownerUid
         && incoming().senderUid == existing().senderUid
         && (!('type' in existing()) ? (!('type' in incoming()) || incoming().type == 'user_mail') : ('type' in incoming() && incoming().type == existing().type))
@@ -360,12 +406,17 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'subject',
               'body',
+              'editHistory',
               'isEdited',
               'editedAt',
               'updatedAt'
             ])
             && incoming().isEdited == true
-            && incoming().editedAt == request.time)
+            && incoming().editedAt == request.time
+            && ('editHistory' in incoming())
+            && incoming().editHistory is list
+            && incoming().editHistory.size() == (('editHistory' in existing() && existing().editHistory is list) ? existing().editHistory.size() + 1 : 1)
+            && (!('editHistory' in existing()) || !(existing().editHistory is list) || existing().editHistory.size() == 0 || incoming().editHistory[0] == existing().editHistory[0]))
           || (existing().senderUid == request.auth.uid
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'reactions',
@@ -383,19 +434,15 @@ service cloud.firestore {
             && (!incoming().diff(existing()).affectedKeys().hasAny(['expiresAt']) || ('destructDurationSeconds' in existing() && existing().destructDurationSeconds != null && !('expiresAt' in existing()))))
         );
 
-      // Allow owner, sender (Unsend), or recipient of an active self-destructing email (auto-destruct cleanup on linkedDocId) to delete
+      // Allow delete ONLY by owner of the document copy, or by sender while unread (Unsend locked once viewed)
       allow delete: if isSignedIn()
         && isValidId(emailId)
         && resource != null
         && (
-          existing().ownerUid == request.auth.uid
-          || existing().senderUid == request.auth.uid
+          resource.data.ownerUid == request.auth.uid
           || (
-            existing().recipientUid == request.auth.uid
-            && 'destructDurationSeconds' in existing()
-            && existing().destructDurationSeconds != null
-            && 'expiresAt' in existing()
-            && existing().expiresAt is timestamp
+            resource.data.senderUid == request.auth.uid
+            && resource.data.isRead == false
           )
         );
     }

@@ -646,4 +646,43 @@ export function validateRecoveryKey(rawKey: string): string | null {
   return null;
 }
 
+export async function generateEmailProof(params: {
+  senderEmail: string;
+  recipientEmail: string;
+  subject: string;
+  body: string;
+  sentAt?: number;
+}): Promise<{
+  proofHash: string;
+  originalSnapshot: {
+    subject: string;
+    body: string;
+    sentAt: number;
+  };
+  editHistory: [];
+}> {
+  const sentAt = params.sentAt ?? Date.now();
+  const payload = `${params.senderEmail}${params.recipientEmail}${params.subject}${params.body}${sentAt}`;
+  if (typeof window === 'undefined' || !window.crypto?.subtle) {
+    throw new Error(
+      'Web Crypto API is unavailable in this browser to generate a tamper-proof message signature.'
+    );
+  }
+  const encoded = new TextEncoder().encode(payload);
+  const digest = await window.crypto.subtle.digest('SHA-256', encoded);
+  const hex16 = Array.from(new Uint8Array(digest))
+    .map((byte) => byte.toString(16).padStart(2, '0'))
+    .join('')
+    .slice(0, 16)
+    .toUpperCase();
 
+  return {
+    proofHash: `DAK-PROOF-${hex16}`,
+    originalSnapshot: {
+      subject: params.subject,
+      body: params.body,
+      sentAt,
+    },
+    editHistory: [],
+  };
+}

@@ -10,6 +10,7 @@ import {
   verifyBeforeUpdateEmail,
 } from 'firebase/auth';
 import {
+  arrayUnion,
   collection,
   deleteDoc,
   deleteField,
@@ -30,6 +31,8 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  Bell,
+  BellOff,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -38,6 +41,7 @@ import {
   Columns2,
   Copy,
   Flame,
+  History,
   Hourglass,
   Inbox,
   KeyRound,
@@ -71,6 +75,8 @@ import {
   DakBoxEmail,
   DESTRUCT_TIMER_OPTIONS,
   DestructDurationSeconds,
+  EmailEditHistoryEntry,
+  EmailOriginalSnapshot,
   MailboxNavFolder,
 } from '../types/email';
 import {
@@ -80,6 +86,7 @@ import {
   containsExternalLinks,
   DAKBOX_DOMAIN,
   DISPLAY_NAME_MAX_LENGTH,
+  generateEmailProof,
   generateRandomAliasLocalPart,
   hashVaultPin,
   isReservedDakBoxEmail,
@@ -109,6 +116,14 @@ import {
 import { AccountSecurityModal } from './AccountSecurityModal';
 import { DakBoxLogo } from './DakBoxLogo';
 import { useDakBoxTheme } from '../contexts/ThemeContext';
+import {
+  BrowserNotificationPermissionState,
+  getBrowserNotificationPermission,
+  playNewEmailChime,
+  requestBrowserNotificationPermission,
+  showNewEmailBrowserNotification,
+  unlockAudioContext,
+} from '../utils/soundAlerts';
 
 interface MailboxHomeProps {
   firebaseUser: FirebaseUser;
@@ -211,6 +226,45 @@ function normalizeReactions(raw: unknown): Record<string, string[]> {
   return result;
 }
 
+function normalizeOriginalSnapshot(
+  raw: unknown
+): EmailOriginalSnapshot | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.subject !== 'string' ||
+    typeof obj.body !== 'string' ||
+    typeof obj.sentAt !== 'number'
+  ) {
+    return null;
+  }
+  return {
+    subject: obj.subject,
+    body: obj.body,
+    sentAt: obj.sentAt,
+  };
+}
+
+function normalizeEditHistory(raw: unknown): EmailEditHistoryEntry[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter(
+      (item): item is Record<string, unknown> =>
+        Boolean(item) && typeof item === 'object' && !Array.isArray(item)
+    )
+    .filter(
+      (item) =>
+        typeof item.subject === 'string' &&
+        typeof item.body === 'string' &&
+        typeof item.editedAt === 'number'
+    )
+    .map((item) => ({
+      subject: item.subject as string,
+      body: item.body as string,
+      editedAt: item.editedAt as number,
+    }));
+}
+
 function formatCountdown(expiresAt: Date, nowMs: number): string {
   const remainingSeconds = Math.max(
     0,
@@ -252,6 +306,32 @@ export function MailboxHome({
       return true;
     }
   });
+  const [doNotDisturb, setDoNotDisturb] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('dakbox_dnd') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const doNotDisturbRef = useRef<boolean>(doNotDisturb);
+  doNotDisturbRef.current = doNotDisturb;
+
+  const [notifPermission, setNotifPermission] =
+    useState<BrowserNotificationPermissionState>(() =>
+      getBrowserNotificationPermission()
+    );
+  const [notifBannerDismissed, setNotifBannerDismissed] = useState<boolean>(
+    () => {
+      try {
+        return (
+          window.localStorage.getItem('dakbox_notif_banner_dismissed') ===
+          'true'
+        );
+      } catch {
+        return false;
+      }
+    }
+  );
   const [emails, setEmails] = useState<DakBoxEmail[]>([]);
   const [emailsLoading, setEmailsLoading] = useState(true);
   const [emailsError, setEmailsError] = useState<string | null>(null);
@@ -378,6 +458,12 @@ export function MailboxHome({
   const [unsendTarget, setUnsendTarget] = useState<DakBoxEmail | null>(null);
   const [unsendingId, setUnsendingId] = useState<string | null>(null);
 
+  // Tamper-Proof Original & Edit History modal state
+  const [historyModalEmailId, setHistoryModalEmailId] = useState<string | null>(
+    null
+  );
+  const [copiedProofId, setCopiedProofId] = useState<string | null>(null);
+
   useEffect(() => {
     setHasComposeDraft(hasStoredComposeDraft(firebaseUser.uid));
   }, [firebaseUser.uid]);
@@ -389,6 +475,46 @@ export function MailboxHome({
       // Ignore storage errors
     }
   }, [desktopSplitView]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('dakbox_dnd', String(doNotDisturb));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [doNotDisturb]);
+
+  useEffect(() => {
+    if (doNotDisturb) return;
+
+    const handleFirstGesture = () => {
+      void unlockAudioContext();
+    };
+
+    window.addEventListener('pointerdown', handleFirstGesture, {
+      once: true,
+      passive: true,
+    });
+    window.addEventListener('keydown', handleFirstGesture, {
+      once: true,
+      passive: true,
+    });
+
+    return () => {
+      window.removeEventListener('pointerdown', handleFirstGesture);
+      window.removeEventListener('keydown', handleFirstGesture);
+    };
+  }, [doNotDisturb]);
+
+  useEffect(() => {
+    const syncPermission = () => {
+      setNotifPermission(getBrowserNotificationPermission());
+    };
+    document.addEventListener('visibilitychange', syncPermission);
+    return () => {
+      document.removeEventListener('visibilitychange', syncPermission);
+    };
+  }, []);
 
   useEffect(() => {
     if (!toastMessage) return;
@@ -534,6 +660,8 @@ export function MailboxHome({
     setShowDetailQuotedText(false);
     setShowReplyEmojiPicker(false);
     setShowReactionEmojiPicker(false);
+    setHistoryModalEmailId(null);
+    setCopiedProofId(null);
   }, [selectedEmailId]);
 
   useEffect(() => {
@@ -681,6 +809,9 @@ export function MailboxHome({
       where('ownerUid', '==', firebaseUser.uid)
     );
 
+    let isInitialSnapshot = true;
+    const seenEmailIds = new Set<string>();
+
     const unsubscribe = onSnapshot(
       emailsQuery,
       (snapshot) => {
@@ -735,6 +866,10 @@ export function MailboxHome({
             reactions: normalizeReactions(data.reactions),
             isEdited: Boolean(data.isEdited),
             editedAt: toDateOrNull(data.editedAt),
+            proofHash:
+              typeof data.proofHash === 'string' ? data.proofHash : undefined,
+            originalSnapshot: normalizeOriginalSnapshot(data.originalSnapshot),
+            editHistory: normalizeEditHistory(data.editHistory),
             destructDurationSeconds:
               data.destructDurationSeconds === 60 ||
               data.destructDurationSeconds === 600 ||
@@ -754,6 +889,54 @@ export function MailboxHome({
           if (!b.createdAt) return 1;
           return b.createdAt.getTime() - a.createdAt.getTime();
         });
+
+        const mappedById = new Map<string, DakBoxEmail>();
+        for (const item of mapped) {
+          mappedById.set(item.id, item);
+        }
+
+        if (isInitialSnapshot) {
+          for (const item of mapped) {
+            seenEmailIds.add(item.id);
+          }
+          isInitialSnapshot = false;
+        } else {
+          const newlyArrivedInboxUnread: DakBoxEmail[] = [];
+          for (const change of snapshot.docChanges()) {
+            if (change.type === 'removed') {
+              seenEmailIds.delete(change.doc.id);
+            } else if (
+              change.type === 'added' &&
+              !seenEmailIds.has(change.doc.id)
+            ) {
+              seenEmailIds.add(change.doc.id);
+              const addedEmail = mappedById.get(change.doc.id);
+              if (
+                addedEmail &&
+                addedEmail.folder === 'inbox' &&
+                !addedEmail.isRead
+              ) {
+                newlyArrivedInboxUnread.push(addedEmail);
+              }
+            }
+          }
+
+          if (newlyArrivedInboxUnread.length > 0 && !doNotDisturbRef.current) {
+            void playNewEmailChime();
+            for (const newEmail of newlyArrivedInboxUnread.slice(0, 3)) {
+              showNewEmailBrowserNotification({
+                senderName: newEmail.senderName || newEmail.senderEmail,
+                subject: newEmail.subject,
+                emailId: newEmail.id,
+                onSelect: () => {
+                  setVaultUnlocked(false);
+                  setActiveFolder('inbox');
+                  setSelectedEmailId(newEmail.id);
+                },
+              });
+            }
+          }
+        }
 
         const currentOpenId = selectedEmailIdRef.current;
         if (currentOpenId) {
@@ -949,6 +1132,7 @@ export function MailboxHome({
         Boolean(vaultModalMode) ||
         Boolean(editingEmail) ||
         Boolean(unsendTarget) ||
+        Boolean(historyModalEmailId) ||
         confirmEmptyTrashOpen;
 
       if (e.key === 'Escape') {
@@ -961,6 +1145,10 @@ export function MailboxHome({
 
         if (confirmEmptyTrashOpen) {
           if (!emptyingTrash) setConfirmEmptyTrashOpen(false);
+          return;
+        }
+        if (historyModalEmailId) {
+          setHistoryModalEmailId(null);
           return;
         }
         if (unsendTarget) {
@@ -1048,6 +1236,7 @@ export function MailboxHome({
     showEditEmojiPicker,
     unsendTarget,
     unsendingId,
+    historyModalEmailId,
     confirmEmptyTrashOpen,
     emptyingTrash,
     showReactionEmojiPicker,
@@ -1096,6 +1285,13 @@ export function MailboxHome({
     return found;
   }, [emails, selectedEmailId, vaultUnlocked]);
 
+  const historyModalEmail = useMemo(() => {
+    if (!historyModalEmailId) return null;
+    const found = emails.find((item) => item.id === historyModalEmailId) || null;
+    if (found && found.folder === 'vault' && !vaultUnlocked) return null;
+    return found;
+  }, [emails, historyModalEmailId, vaultUnlocked]);
+
   const isVaultLockedOut = Boolean(
     vaultLockoutUntil && vaultNowMs < vaultLockoutUntil
   );
@@ -1135,6 +1331,71 @@ export function MailboxHome({
       setActiveFolder('inbox');
     }
     setToastMessage('Secret Vault locked. 🔐');
+  };
+
+  const handleRequestBrowserNotifications = async () => {
+    await unlockAudioContext();
+    const result = await requestBrowserNotificationPermission();
+    setNotifPermission(result);
+    if (result === 'granted') {
+      setNotifBannerDismissed(true);
+      try {
+        window.localStorage.setItem('dakbox_notif_banner_dismissed', 'true');
+      } catch {
+        // Ignore storage errors
+      }
+      void playNewEmailChime();
+      setToastMessage('Browser notifications enabled 🔔');
+    } else if (result === 'denied') {
+      setNotifBannerDismissed(true);
+      try {
+        window.localStorage.setItem('dakbox_notif_banner_dismissed', 'true');
+      } catch {
+        // Ignore storage errors
+      }
+      setToastMessage(
+        'Browser alerts blocked by browser settings. Sound chimes stay active.'
+      );
+    }
+  };
+
+  const handleDismissNotifBanner = () => {
+    setNotifBannerDismissed(true);
+    try {
+      window.localStorage.setItem('dakbox_notif_banner_dismissed', 'true');
+    } catch {
+      // Ignore storage errors
+    }
+  };
+
+  const handleToggleDoNotDisturb = async () => {
+    const nextDnd = !doNotDisturb;
+    setDoNotDisturb(nextDnd);
+
+    if (nextDnd) {
+      setToastMessage('Do Not Disturb enabled 🔕');
+      return;
+    }
+
+    await unlockAudioContext();
+    void playNewEmailChime();
+
+    const currentPerm = getBrowserNotificationPermission();
+    setNotifPermission(currentPerm);
+    if (currentPerm === 'default') {
+      const updatedPerm = await requestBrowserNotificationPermission();
+      setNotifPermission(updatedPerm);
+      if (updatedPerm === 'granted' || updatedPerm === 'denied') {
+        setNotifBannerDismissed(true);
+        try {
+          window.localStorage.setItem('dakbox_notif_banner_dismissed', 'true');
+        } catch {
+          // Ignore storage errors
+        }
+      }
+    }
+
+    setToastMessage('Notifications On 🔔');
   };
 
   const handleMoveEmailFolder = async (
@@ -1724,6 +1985,19 @@ export function MailboxHome({
     });
   };
 
+  const handleCopyProofId = async (proofHash: string) => {
+    if (!proofHash) return;
+    try {
+      await navigator.clipboard.writeText(proofHash);
+      setCopiedProofId(proofHash);
+      window.setTimeout(() => {
+        setCopiedProofId((prev) => (prev === proofHash ? null : prev));
+      }, 2000);
+    } catch {
+      setToastMessage('Unable to copy Proof ID.');
+    }
+  };
+
   const handleSaveEditedEmail = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingEmail || editSaving) return;
@@ -1736,15 +2010,40 @@ export function MailboxHome({
       return;
     }
 
+    if (
+      cleanSubject === editingEmail.subject &&
+      cleanBody === editingEmail.body
+    ) {
+      setEditingEmail(null);
+      setShowEditEmojiPicker(false);
+      return;
+    }
+
+    const existingHistory = editingEmail.editHistory ?? [];
+    if (existingHistory.length >= 50) {
+      setEditError(
+        'Maximum edit history limit (50 revisions) reached for this message.'
+      );
+      return;
+    }
+
     setEditSaving(true);
     setEditError(null);
     setShowEditEmojiPicker(false);
+
+    const historyEntry: EmailEditHistoryEntry = {
+      subject: editingEmail.subject.slice(0, SUBJECT_MAX_LENGTH),
+      body: editingEmail.body.slice(0, BODY_MAX_LENGTH),
+      editedAt: Date.now(),
+    };
+    const nextEditHistory = [...existingHistory, historyEntry];
 
     const emailPath = `emails/${editingEmail.id}`;
     try {
       await updateDoc(doc(db, 'emails', editingEmail.id), {
         subject: cleanSubject,
         body: cleanBody,
+        editHistory: nextEditHistory,
         isEdited: true,
         editedAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -1768,6 +2067,7 @@ export function MailboxHome({
         await updateDoc(doc(db, 'emails', editingEmail.linkedDocId), {
           subject: cleanSubject,
           body: cleanBody,
+          editHistory: arrayUnion(historyEntry),
           isEdited: true,
           editedAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
@@ -1783,7 +2083,7 @@ export function MailboxHome({
 
     setEditSaving(false);
     setEditingEmail(null);
-    setToastMessage('Email updated.');
+    setToastMessage('Email updated. Previous version preserved in edit history.');
   };
 
   const handleRequestUnsend = (
@@ -1791,12 +2091,25 @@ export function MailboxHome({
     emailItem: DakBoxEmail
   ) => {
     if (e) e.stopPropagation();
+    if (emailItem.isRead) {
+      setToastMessage(
+        'Cannot unsend after the recipient has viewed this message (Proof locked).'
+      );
+      return;
+    }
     setUnsendTarget(emailItem);
   };
 
   const handleConfirmUnsend = async () => {
     if (!unsendTarget || unsendingId) return;
     const target = unsendTarget;
+    if (target.isRead) {
+      setUnsendTarget(null);
+      setToastMessage(
+        'Cannot unsend after the recipient has viewed this message (Proof locked).'
+      );
+      return;
+    }
     setUnsendingId(target.id);
 
     const emailPath = `emails/${target.id}`;
@@ -1821,7 +2134,7 @@ export function MailboxHome({
       try {
         await deleteDoc(doc(db, 'emails', target.linkedDocId));
       } catch (linkedError) {
-        // Recipient may have already deleted their copy
+        // Recipient may have already deleted their copy or viewed it
         console.warn(
           'Unable to delete linkedDocId during unsend:',
           linkedError
@@ -2235,6 +2548,20 @@ export function MailboxHome({
       : effectiveDisplayName.trim().slice(0, 80);
     const cleanReplyBody = replyBody.slice(0, 10000);
 
+    let proof;
+    try {
+      proof = await generateEmailProof({
+        senderEmail: chosenFrom,
+        recipientEmail: replyToEmail,
+        subject: replySubject,
+        body: cleanReplyBody,
+      });
+    } catch {
+      setReplyError('Unable to generate cryptographic proof for this reply.');
+      setReplySending(false);
+      return;
+    }
+
     const senderDocRef = doc(collection(db, 'emails'));
     const recipientDocRef = doc(collection(db, 'emails'));
 
@@ -2256,6 +2583,9 @@ export function MailboxHome({
       isRead: false,
       isStarred: false,
       type: 'user_mail',
+      proofHash: proof.proofHash,
+      originalSnapshot: proof.originalSnapshot,
+      editHistory: proof.editHistory,
       destructDurationSeconds: replyDestructDurationSeconds,
       createdAt: serverTimestamp(),
     });
@@ -2277,6 +2607,9 @@ export function MailboxHome({
       isRead: false,
       isStarred: false,
       type: 'user_mail',
+      proofHash: proof.proofHash,
+      originalSnapshot: proof.originalSnapshot,
+      editHistory: proof.editHistory,
       destructDurationSeconds: replyDestructDurationSeconds,
       createdAt: serverTimestamp(),
     });
@@ -3172,6 +3505,39 @@ export function MailboxHome({
 
             <button
               type="button"
+              onClick={() => void handleToggleDoNotDisturb()}
+              aria-pressed={doNotDisturb}
+              aria-label={
+                doNotDisturb
+                  ? 'Do Not Disturb is active. Click to turn notifications on.'
+                  : 'Notifications are on. Click to enable Do Not Disturb.'
+              }
+              title={
+                doNotDisturb
+                  ? 'Do Not Disturb 🔕 — Click to turn notifications on'
+                  : 'Notifications On — Click to enable Do Not Disturb'
+              }
+              className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-2.5 xl:px-3 py-2 text-xs font-medium shadow-2xs transition-all whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+                doNotDisturb
+                  ? 'border-amber-200 dark:border-amber-500/30 bg-amber-50/80 dark:bg-amber-500/10 text-amber-800 dark:text-amber-300 hover:bg-amber-100/80 dark:hover:bg-amber-500/20'
+                  : 'border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/70 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100/80 dark:hover:bg-emerald-500/20'
+              }`}
+            >
+              {doNotDisturb ? (
+                <>
+                  <BellOff className="h-4 w-4 shrink-0" />
+                  <span className="hidden xl:inline">Do Not Disturb 🔕</span>
+                </>
+              ) : (
+                <>
+                  <Bell className="h-4 w-4 shrink-0" />
+                  <span className="hidden xl:inline">Notifications On</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={toggleTheme}
               aria-label={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
               title={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
@@ -3283,6 +3649,29 @@ export function MailboxHome({
                           {userAliases.length}
                         </span>
                       )}
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setUserMenuOpen(false);
+                        void handleToggleDoNotDisturb();
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white whitespace-nowrap"
+                    >
+                      <span className="flex items-center gap-2.5">
+                        {doNotDisturb ? (
+                          <BellOff className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                        ) : (
+                          <Bell className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                        )}
+                        <span>
+                          {doNotDisturb
+                            ? 'Do Not Disturb 🔕'
+                            : 'Notifications On'}
+                        </span>
+                      </span>
                     </button>
                   </div>
 
@@ -3605,12 +3994,49 @@ export function MailboxHome({
 
         {/* Main Content Area */}
         <main
-          className={`min-w-0 flex-1 p-3 sm:p-6 pb-24 md:pb-6 ${
+          className={`min-w-0 flex-1 p-3 sm:p-6 pb-24 md:pb-6 flex flex-col ${
             desktopSplitView ? 'lg:p-4 lg:h-full lg:overflow-hidden' : ''
           }`}
         >
+          {!doNotDisturb &&
+            notifPermission === 'default' &&
+            !notifBannerDismissed &&
+            !emailsLoading && (
+              <div
+                role="region"
+                aria-label="Browser notification permission prompt"
+                className="mb-3 shrink-0 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-200/80 dark:border-blue-500/30 bg-blue-50/75 dark:bg-blue-500/10 px-3.5 py-2.5 text-xs sm:text-sm text-slate-700 dark:text-slate-200 shadow-2xs"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-blue-100 dark:bg-blue-500/20 text-blue-600 dark:text-blue-300">
+                    <Bell className="h-4 w-4" />
+                  </div>
+                  <p className="font-medium leading-snug">
+                    Enable desktop &amp; mobile alerts to get notified when new emails arrive in the background.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0 ml-auto">
+                  <button
+                    type="button"
+                    onClick={() => void handleRequestBrowserNotifications()}
+                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white shadow-2xs transition-colors hover:bg-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+                  >
+                    Enable Alerts
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDismissNotifBanner}
+                    aria-label="Dismiss notification prompt"
+                    className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 dark:text-slate-400 transition-colors hover:bg-blue-100/70 dark:hover:bg-blue-500/20 hover:text-slate-700 dark:hover:text-slate-100"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+            )}
+
           <div
-            className={`h-full rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm overflow-hidden flex flex-col ${
+            className={`flex-1 min-h-0 rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm overflow-hidden flex flex-col ${
               desktopSplitView ? 'lg:flex-row' : ''
             }`}
           >
@@ -3713,16 +4139,40 @@ export function MailboxHome({
                                   <span>Edit</span>
                                 </button>
 
-                                <button
-                                  type="button"
-                                  onClick={(e) =>
-                                    handleRequestUnsend(e, selectedEmail)
+                                <span
+                                  title={
+                                    selectedEmail.isRead
+                                      ? 'Cannot unsend after the recipient has viewed this message (Proof locked).'
+                                      : 'Unsend email'
                                   }
-                                  className="hidden md:inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-50/80 dark:bg-amber-500/15 px-3.5 py-1.5 text-sm font-medium text-amber-800 dark:text-amber-300 shadow-2xs transition-all hover:bg-amber-100 dark:hover:bg-amber-500/25 whitespace-nowrap shrink-0"
+                                  className="hidden md:inline-flex shrink-0"
                                 >
-                                  <Undo2 className="h-3.5 w-3.5" />
-                                  <span>Unsend</span>
-                                </button>
+                                  <button
+                                    type="button"
+                                    disabled={selectedEmail.isRead}
+                                    aria-disabled={selectedEmail.isRead}
+                                    title={
+                                      selectedEmail.isRead
+                                        ? 'Cannot unsend after the recipient has viewed this message (Proof locked).'
+                                        : 'Unsend email'
+                                    }
+                                    onClick={(e) =>
+                                      handleRequestUnsend(e, selectedEmail)
+                                    }
+                                    className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-sm font-medium shadow-2xs transition-all whitespace-nowrap shrink-0 ${
+                                      selectedEmail.isRead
+                                        ? 'border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/70 text-slate-400 dark:text-slate-500 cursor-not-allowed opacity-65'
+                                        : 'border-amber-200 dark:border-amber-500/30 bg-amber-50/80 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-500/25'
+                                    }`}
+                                  >
+                                    {selectedEmail.isRead ? (
+                                      <Lock className="h-3.5 w-3.5" />
+                                    ) : (
+                                      <Undo2 className="h-3.5 w-3.5" />
+                                    )}
+                                    <span>Unsend</span>
+                                  </button>
+                                </span>
                               </>
                             )}
 
@@ -3862,16 +4312,40 @@ export function MailboxHome({
                               <span>Edit</span>
                             </button>
 
-                            <button
-                              type="button"
-                              onClick={(e) =>
-                                handleRequestUnsend(e, selectedEmail)
+                            <span
+                              title={
+                                selectedEmail.isRead
+                                  ? 'Cannot unsend after the recipient has viewed this message (Proof locked).'
+                                  : 'Unsend email'
                               }
-                              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-amber-200 dark:border-amber-500/30 bg-amber-50/90 dark:bg-amber-500/15 px-3 py-1 text-xs font-medium text-amber-800 dark:text-amber-300 whitespace-nowrap shrink-0"
+                              className="inline-flex shrink-0"
                             >
-                              <Undo2 className="h-3.5 w-3.5" />
-                              <span>Unsend</span>
-                            </button>
+                              <button
+                                type="button"
+                                disabled={selectedEmail.isRead}
+                                aria-disabled={selectedEmail.isRead}
+                                title={
+                                  selectedEmail.isRead
+                                    ? 'Cannot unsend after the recipient has viewed this message (Proof locked).'
+                                    : 'Unsend email'
+                                }
+                                onClick={(e) =>
+                                  handleRequestUnsend(e, selectedEmail)
+                                }
+                                className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-3 py-1 text-xs font-medium whitespace-nowrap shrink-0 ${
+                                  selectedEmail.isRead
+                                    ? 'border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/70 text-slate-400 dark:text-slate-500 cursor-not-allowed opacity-65'
+                                    : 'border-amber-200 dark:border-amber-500/30 bg-amber-50/90 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                                }`}
+                              >
+                                {selectedEmail.isRead ? (
+                                  <Lock className="h-3.5 w-3.5" />
+                                ) : (
+                                  <Undo2 className="h-3.5 w-3.5" />
+                                )}
+                                <span>Unsend</span>
+                              </button>
+                            </span>
                           </>
                         )}
                       </div>
@@ -3934,16 +4408,21 @@ export function MailboxHome({
                           {selectedEmail.subject || '(No subject)'}
                         </h1>
                         {selectedEmail.isEdited && (
-                          <span
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setHistoryModalEmailId(selectedEmail.id)
+                            }
                             title={
                               selectedEmail.editedAt
-                                ? `Edited ${formatFullTimestamp(selectedEmail.editedAt)}`
-                                : 'Edited by sender'
+                                ? `Edited ${formatFullTimestamp(selectedEmail.editedAt)} — Click to view original message and edit history`
+                                : 'Edited by sender — Click to view original message and edit history'
                             }
-                            className="inline-flex items-center rounded-md border border-amber-200/80 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-300"
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300/90 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/15 px-2.5 py-1 text-xs font-semibold text-amber-800 dark:text-amber-300 transition-colors hover:bg-amber-100 dark:hover:bg-amber-500/25 cursor-pointer"
                           >
-                            (Edited)
-                          </span>
+                            <History className="h-3.5 w-3.5 shrink-0" />
+                            <span>Edited • View Original &amp; History</span>
+                          </button>
                         )}
                       </div>
 
@@ -4491,6 +4970,50 @@ export function MailboxHome({
                           )}
                         </div>
                       )}
+
+                      {(selectedEmail.proofHash || selectedEmail.isEdited) && (
+                        <div className="max-w-3xl pt-4 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2.5">
+                          {selectedEmail.proofHash && (
+                            <div className="inline-flex items-center gap-2 rounded-xl border border-emerald-200/90 dark:border-emerald-500/30 bg-emerald-50/75 dark:bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-900 dark:text-emerald-200">
+                              <span aria-hidden="true">🛡️</span>
+                              <span>Verified Proof ID:</span>
+                              <code className="font-mono font-semibold tracking-tight text-emerald-950 dark:text-emerald-100">
+                                {selectedEmail.proofHash}
+                              </code>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleCopyProofId(
+                                    selectedEmail.proofHash!
+                                  )
+                                }
+                                title="Copy Proof ID"
+                                aria-label="Copy Proof ID"
+                                className="ml-0.5 inline-flex h-6 w-6 items-center justify-center rounded-md text-emerald-700 dark:text-emerald-300 hover:bg-emerald-200/60 dark:hover:bg-emerald-500/20 transition-colors"
+                              >
+                                {copiedProofId === selectedEmail.proofHash ? (
+                                  <Check className="h-3.5 w-3.5" />
+                                ) : (
+                                  <Copy className="h-3.5 w-3.5" />
+                                )}
+                              </button>
+                            </div>
+                          )}
+
+                          {selectedEmail.isEdited && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setHistoryModalEmailId(selectedEmail.id)
+                              }
+                              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-200/90 dark:border-amber-500/30 bg-amber-50/80 dark:bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-800 dark:text-amber-300 transition-colors hover:bg-amber-100 dark:hover:bg-amber-500/25 cursor-pointer"
+                            >
+                              <History className="h-3.5 w-3.5 shrink-0" />
+                              <span>Edited • View Original &amp; History</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </article>
                   </>
                 ) : (
@@ -4974,17 +5497,52 @@ export function MailboxHome({
                                           >
                                             <Pencil className="h-3.5 w-3.5" />
                                           </button>
-                                          <button
-                                            type="button"
-                                            onClick={(e) =>
-                                              handleRequestUnsend(e, emailItem)
+                                          <span
+                                            onClick={(e) => {
+                                              if (emailItem.isRead) {
+                                                e.stopPropagation();
+                                              }
+                                            }}
+                                            title={
+                                              emailItem.isRead
+                                                ? 'Cannot unsend after the recipient has viewed this message (Proof locked).'
+                                                : 'Unsend email'
                                             }
-                                            title="Unsend email"
-                                            aria-label="Unsend email"
-                                            className="flex h-7 w-7 items-center justify-center rounded-lg border border-amber-200 dark:border-amber-500/30 bg-amber-50/80 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 transition-colors hover:bg-amber-100 dark:hover:bg-amber-500/25 hover:text-amber-900"
+                                            className="inline-flex"
                                           >
-                                            <Undo2 className="h-3.5 w-3.5" />
-                                          </button>
+                                            <button
+                                              type="button"
+                                              disabled={emailItem.isRead}
+                                              aria-disabled={emailItem.isRead}
+                                              onClick={(e) =>
+                                                handleRequestUnsend(
+                                                  e,
+                                                  emailItem
+                                                )
+                                              }
+                                              title={
+                                                emailItem.isRead
+                                                  ? 'Cannot unsend after the recipient has viewed this message (Proof locked).'
+                                                  : 'Unsend email'
+                                              }
+                                              aria-label={
+                                                emailItem.isRead
+                                                  ? 'Cannot unsend after the recipient has viewed this message (Proof locked).'
+                                                  : 'Unsend email'
+                                              }
+                                              className={`flex h-7 w-7 items-center justify-center rounded-lg border transition-colors ${
+                                                emailItem.isRead
+                                                  ? 'border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/70 text-slate-400 dark:text-slate-500 cursor-not-allowed opacity-65'
+                                                  : 'border-amber-200 dark:border-amber-500/30 bg-amber-50/80 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-500/25 hover:text-amber-900'
+                                              }`}
+                                            >
+                                              {emailItem.isRead ? (
+                                                <Lock className="h-3.5 w-3.5" />
+                                              ) : (
+                                                <Undo2 className="h-3.5 w-3.5" />
+                                              )}
+                                            </button>
+                                          </span>
                                         </>
                                       )}
                                       <button
@@ -5651,6 +6209,168 @@ export function MailboxHome({
                     <span>Unsend Email</span>
                   </>
                 )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Tamper-Proof Original & Edit History Modal */}
+      {historyModalEmail && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/45 dark:bg-slate-950/75 p-0 sm:p-6 backdrop-blur-[2px] animate-dakbox-fade"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="history-modal-title"
+          onClick={() => setHistoryModalEmailId(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="relative flex w-full max-w-2xl flex-col rounded-t-2xl sm:rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl max-h-[90dvh] animate-dakbox-modal"
+          >
+            <div className="flex items-start justify-between gap-4 border-b border-slate-200 dark:border-slate-800 px-5 sm:px-6 py-4">
+              <div className="min-w-0 space-y-1.5">
+                <div className="flex items-center gap-2">
+                  <ShieldCheck className="h-5 w-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <h2
+                    id="history-modal-title"
+                    className="font-display text-base font-semibold text-slate-900 dark:text-slate-100"
+                  >
+                    Tamper-Proof Anti-Denial History
+                  </h2>
+                </div>
+                {historyModalEmail.proofHash && (
+                  <div className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/80 dark:bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-900 dark:text-emerald-200">
+                    <span aria-hidden="true">🛡️</span>
+                    <span>Proof ID:</span>
+                    <code className="font-mono font-semibold">
+                      {historyModalEmail.proofHash}
+                    </code>
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setHistoryModalEmailId(null)}
+                aria-label="Close edit history modal"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 transition-colors hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto px-5 sm:px-6 py-5 space-y-5">
+              {/* Original Unedited Message */}
+              <section className="rounded-2xl border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/50 dark:bg-emerald-500/10 p-4 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 rounded-md bg-emerald-100 dark:bg-emerald-500/20 px-2 py-0.5 text-xs font-semibold text-emerald-900 dark:text-emerald-200">
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    <span>Original Unedited Message</span>
+                  </span>
+                  <span className="font-mono text-[11px] text-emerald-800/80 dark:text-emerald-300/80">
+                    {historyModalEmail.originalSnapshot
+                      ? `Sent ${formatFullTimestamp(new Date(historyModalEmail.originalSnapshot.sentAt))}`
+                      : historyModalEmail.createdAt
+                        ? `Sent ${formatFullTimestamp(historyModalEmail.createdAt)}`
+                        : 'Immutable Origin'}
+                  </span>
+                </div>
+
+                {historyModalEmail.originalSnapshot ? (
+                  <div className="space-y-1.5">
+                    <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      {historyModalEmail.originalSnapshot.subject ||
+                        '(No subject)'}
+                    </p>
+                    <p className="text-sm leading-relaxed text-slate-700 dark:text-slate-300 whitespace-pre-wrap break-words">
+                      {historyModalEmail.originalSnapshot.body}
+                    </p>
+                  </div>
+                ) : (
+                  <p className="text-xs italic text-slate-500 dark:text-slate-400">
+                    Original snapshot was not recorded for this legacy message.
+                  </p>
+                )}
+              </section>
+
+              {/* Archived Edit Versions */}
+              <section className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Edit Timeline (
+                    {(historyModalEmail.editHistory ?? []).length}{' '}
+                    {(historyModalEmail.editHistory ?? []).length === 1
+                      ? 'archived revision'
+                      : 'archived revisions'}
+                    )
+                  </h3>
+                </div>
+
+                {(historyModalEmail.editHistory ?? []).length === 0 ? (
+                  <p className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-4 py-3 text-xs text-slate-500 dark:text-slate-400">
+                    No prior edit revisions recorded in history.
+                  </p>
+                ) : (
+                  <div className="space-y-3">
+                    {(historyModalEmail.editHistory ?? []).map(
+                      (entry, index) => (
+                        <div
+                          key={`${entry.editedAt}-${index}`}
+                          className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-4 space-y-2"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-1.5 rounded-md border border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                              <Clock className="h-3 w-3" />
+                              <span>
+                                Version #{index + 1} (Replaced on edit)
+                              </span>
+                            </span>
+                            <time className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                              {formatFullTimestamp(new Date(entry.editedAt))}
+                            </time>
+                          </div>
+                          <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                            {entry.subject || '(No subject)'}
+                          </p>
+                          <p className="text-sm leading-relaxed text-slate-700 dark:text-slate-300 whitespace-pre-wrap break-words">
+                            {entry.body}
+                          </p>
+                        </div>
+                      )
+                    )}
+                  </div>
+                )}
+              </section>
+
+              {/* Current Live Version */}
+              <section className="rounded-2xl border border-blue-200 dark:border-blue-500/30 bg-blue-50/40 dark:bg-blue-500/10 p-4 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 rounded-md bg-blue-100 dark:bg-blue-500/20 px-2 py-0.5 text-xs font-semibold text-blue-900 dark:text-blue-200">
+                    <span>Current Live Version</span>
+                  </span>
+                  <time className="font-mono text-[11px] text-blue-800/80 dark:text-blue-300/80">
+                    {historyModalEmail.editedAt
+                      ? `Last edited ${formatFullTimestamp(historyModalEmail.editedAt)}`
+                      : 'Latest'}
+                  </time>
+                </div>
+                <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  {historyModalEmail.subject || '(No subject)'}
+                </p>
+                <p className="text-sm leading-relaxed text-slate-700 dark:text-slate-300 whitespace-pre-wrap break-words">
+                  {historyModalEmail.body}
+                </p>
+              </section>
+            </div>
+
+            <div className="flex items-center justify-end border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-5 sm:px-6 py-3.5 rounded-b-2xl">
+              <button
+                type="button"
+                onClick={() => setHistoryModalEmailId(null)}
+                className="min-h-[38px] rounded-xl bg-slate-900 dark:bg-slate-100 px-4 py-1.5 text-sm font-semibold text-white dark:text-slate-900 transition-colors hover:bg-slate-800 dark:hover:bg-white"
+              >
+                Close
               </button>
             </div>
           </div>

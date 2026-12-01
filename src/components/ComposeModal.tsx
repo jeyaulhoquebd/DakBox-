@@ -18,6 +18,7 @@ import {
 import {
   buildDakBoxEmail,
   DAKBOX_DOMAIN,
+  generateEmailProof,
   isReservedDakBoxEmail,
   normalizeUsernameInput,
   SYSTEM_VERIFY_EMAIL,
@@ -457,6 +458,20 @@ export function ComposeModal({
       .trim()
       .slice(0, 80);
 
+    let proof;
+    try {
+      proof = await generateEmailProof({
+        senderEmail,
+        recipientEmail,
+        subject: cleanSubject,
+        body: cleanBody,
+      });
+    } catch {
+      setError('Unable to generate cryptographic proof for this message.');
+      setSending(false);
+      return;
+    }
+
     const senderDocRef = doc(collection(db, 'emails'));
     const recipientDocRef = doc(collection(db, 'emails'));
 
@@ -476,6 +491,9 @@ export function ComposeModal({
       isRead: false,
       isStarred: false,
       type: 'user_mail',
+      proofHash: proof.proofHash,
+      originalSnapshot: proof.originalSnapshot,
+      editHistory: proof.editHistory,
       destructDurationSeconds,
       createdAt: serverTimestamp(),
     });
@@ -495,6 +513,9 @@ export function ComposeModal({
       isRead: false,
       isStarred: false,
       type: 'user_mail',
+      proofHash: proof.proofHash,
+      originalSnapshot: proof.originalSnapshot,
+      editHistory: proof.editHistory,
       destructDurationSeconds,
       createdAt: serverTimestamp(),
     });

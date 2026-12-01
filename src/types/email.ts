@@ -13,6 +13,18 @@ export const DESTRUCT_TIMER_OPTIONS: ReadonlyArray<{
   { label: '24 Hours', value: 86400 },
 ];
 
+export interface EmailOriginalSnapshot {
+  subject: string;
+  body: string;
+  sentAt: number;
+}
+
+export interface EmailEditHistoryEntry {
+  subject: string;
+  body: string;
+  editedAt: number;
+}
+
 export interface DakBoxEmail {
   id: string;
   ownerUid: string;
@@ -36,6 +48,9 @@ export interface DakBoxEmail {
   reactions?: Record<string, string[]>;
   isEdited?: boolean;
   editedAt?: Date | null;
+  proofHash?: string;
+  originalSnapshot?: EmailOriginalSnapshot | null;
+  editHistory?: EmailEditHistoryEntry[];
   destructDurationSeconds?: DestructDurationSeconds | null;
   expiresAt?: Date | null;
   createdAt: Date | null;

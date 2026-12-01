@@ -290,6 +290,21 @@
           "format": "date-time",
           "description": "Server timestamp when the sender last edited the email."
         },
+        "proofHash": {
+          "type": "string",
+          "description": "Immutable SHA-256 tamper-proof message signature prefix (DAK-PROOF-<16 uppercase hex chars>).",
+          "minLength": 26,
+          "maxLength": 26,
+          "pattern": "^DAK-PROOF-[A-F0-9]{16}$"
+        },
+        "originalSnapshot": {
+          "type": "object",
+          "description": "Immutable original message snapshot ({ subject, body, sentAt }) captured at send/reply time."
+        },
+        "editHistory": {
+          "type": "array",
+          "description": "Append-only chronological list of prior message versions ({ subject, body, editedAt }) preserved on every edit."
+        },
         "destructDurationSeconds": {
           "type": "integer",
           "description": "Optional self-destruct duration in seconds (60, 600, 3600, or 86400), or null when no timer is set.",
