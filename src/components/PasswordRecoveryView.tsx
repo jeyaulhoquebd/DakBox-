@@ -1,30 +1,27 @@
-import React, { useState } from 'react';
-import { addDoc, collection, serverTimestamp } from 'firebase/firestore';
+import React, { useEffect, useState } from 'react';
+import { sendPasswordResetEmail } from 'firebase/auth';
+import { doc, getDoc } from 'firebase/firestore';
 import {
   AlertCircle,
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
-  Eye,
-  EyeOff,
-  KeyRound,
+  Clock,
   Loader2,
-  Lock,
   Mail,
+  RefreshCw,
 } from 'lucide-react';
-import { db } from '../firebase.js';
+import { auth, db } from '../firebase.js';
 import {
   buildDakBoxEmail,
+  DAKBOX_DOMAIN,
   EMAIL_MAX_LENGTH,
-  hashRecoveryKey,
   normalizeRecoveryGmail,
-  normalizeRecoveryKeyInput,
   normalizeUsernameInput,
   RECOVERY_GMAIL_MAX_LENGTH,
+  UserDirectoryEntry,
   validateFullDakBoxEmail,
   validateRecoveryGmail,
-  validateRecoveryKey,
-  validateStrongPassword,
   validateUsername,
 } from '../utils/dakboxAuth';
 import {
@@ -32,15 +29,14 @@ import {
   isPermissionError,
   OperationType,
 } from '../utils/firestoreErrors';
-import { PasswordRequirementsChecklist } from './PasswordRequirementsChecklist';
-
-type RecoveryMethod = 'recovery_key' | 'recovery_gmail';
 
 interface PasswordRecoveryViewProps {
   initialUsername?: string;
   onBackToSignIn: () => void;
   onFatalError: (error: Error) => void;
 }
+
+const RESEND_COOLDOWN_MS = 60 * 1000;
 
 export function PasswordRecoveryView({
   initialUsername = '',
@@ -52,25 +48,53 @@ export function PasswordRecoveryView({
       ? buildDakBoxEmail(normalizeUsernameInput(initialUsername))
       : '';
 
-  const [method, setMethod] = useState<RecoveryMethod>('recovery_key');
-
-  // Method 1 & shared DakBox Email
   const [dakboxEmail, setDakboxEmail] = useState(initialDakboxEmail);
-  const [recoveryKeyInput, setRecoveryKeyInput] = useState('');
-  const [newPassword, setNewPassword] = useState('');
-  const [confirmNewPassword, setConfirmNewPassword] = useState('');
-  const [showPasswords, setShowPasswords] = useState(false);
-
-  // Method 2: Recovery Gmail
-  const [recoveryGmailInput, setRecoveryGmailInput] = useState('');
-
+  const [recoveryGmail, setRecoveryGmail] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [submittedSuccess, setSubmittedSuccess] = useState(false);
+  const [sentInfo, setSentInfo] = useState<{
+    dakboxEmail: string;
+    recoveryGmail: string;
+    authEmail: string;
+  } | null>(null);
+  const [resendCooldownUntil, setResendCooldownUntil] = useState<number | null>(
+    null
+  );
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
-  const handleMethodSwitch = (nextMethod: RecoveryMethod) => {
-    setMethod(nextMethod);
-    setErrorMessage(null);
+  useEffect(() => {
+    if (!resendCooldownUntil) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      const current = Date.now();
+      setNowMs(current);
+      if (current >= resendCooldownUntil) {
+        setResendCooldownUntil(null);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [resendCooldownUntil]);
+
+  const isResendCooling = Boolean(
+    resendCooldownUntil && nowMs < resendCooldownUntil
+  );
+  const resendCooldownSeconds = resendCooldownUntil
+    ? Math.max(0, Math.ceil((resendCooldownUntil - nowMs) / 1000))
+    : 0;
+
+  const resolveInputDakboxEmail = (): { email?: string; error?: string } => {
+    const raw = dakboxEmail.trim().toLowerCase();
+    if (!raw) {
+      return { error: 'Please enter your DakBox email address.' };
+    }
+    if (raw.includes('@')) {
+      const err = validateFullDakBoxEmail(raw);
+      if (err) return { error: err };
+      return { email: raw };
+    }
+    const userErr = validateUsername(raw);
+    if (userErr) return { error: userErr };
+    return { email: buildDakBoxEmail(normalizeUsernameInput(raw)) };
   };
 
   const handleSubmitRecovery = async (e: React.FormEvent) => {
@@ -78,187 +102,158 @@ export function PasswordRecoveryView({
     if (submitting) return;
     setErrorMessage(null);
 
-    const emailErr = validateFullDakBoxEmail(dakboxEmail);
-    if (emailErr) {
-      setErrorMessage(emailErr);
+    const resolved = resolveInputDakboxEmail();
+    if (resolved.error || !resolved.email) {
+      setErrorMessage(resolved.error || 'Enter a valid @dakbox.com address.');
       return;
     }
-    const cleanEmail = dakboxEmail.trim().toLowerCase();
 
-    const recoveryApiUrl = import.meta.env.VITE_RECOVERY_API_URL?.trim();
+    const gmailErr = validateRecoveryGmail(recoveryGmail);
+    if (gmailErr) {
+      setErrorMessage(gmailErr);
+      return;
+    }
 
-    if (method === 'recovery_key') {
-      const keyErr = validateRecoveryKey(recoveryKeyInput);
-      if (keyErr) {
-        setErrorMessage(keyErr);
-        return;
-      }
-      const passwordPolicyErr = validateStrongPassword(newPassword);
-      if (passwordPolicyErr) {
-        setErrorMessage(passwordPolicyErr);
-        return;
-      }
-      if (newPassword !== confirmNewPassword) {
-        setErrorMessage("Those new passwords didn't match. Try again.");
-        return;
-      }
+    const cleanDakboxEmail = resolved.email;
+    const cleanRecoveryGmail = normalizeRecoveryGmail(recoveryGmail);
+    setSubmitting(true);
 
-      setSubmitting(true);
+    try {
+      const directoryPath = `user_directory/${cleanDakboxEmail}`;
+      let dirSnap;
       try {
-        const normalizedKey = normalizeRecoveryKeyInput(recoveryKeyInput);
-        const recoveryKeyHash = await hashRecoveryKey(normalizedKey);
-
-        if (recoveryApiUrl) {
-          const response = await fetch(recoveryApiUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              email: cleanEmail,
-              method: 'recovery_key',
-              recoveryKeyHash,
-              newPassword,
-            }),
-          });
-
-          if (!response.ok) {
-            let apiMessage =
-              'Could not verify recovery details. Please check your entries and try again.';
-            try {
-              const data = (await response.json()) as {
-                message?: string;
-                error?: string;
-              };
-              if (data?.message) apiMessage = data.message;
-              else if (data?.error) apiMessage = data.error;
-            } catch {
-              // Keep default message if response is non-JSON
-            }
-            setErrorMessage(apiMessage);
-            return;
-          }
-        } else {
-          // Client-only safe fallback: never store plaintext newPassword in Firestore
-          await addDoc(collection(db, 'password_reset_requests'), {
-            email: cleanEmail,
-            method: 'recovery_key',
-            recoveryKeyHashAttempt: recoveryKeyHash,
-            status: 'pending',
-            requestedAt: serverTimestamp(),
-          });
-        }
-
-        setNewPassword('');
-        setConfirmNewPassword('');
-        setRecoveryKeyInput('');
-        setSubmittedSuccess(true);
-      } catch (error) {
-        if (isPermissionError(error)) {
+        dirSnap = await getDoc(doc(db, 'user_directory', cleanDakboxEmail));
+      } catch (fsErr) {
+        if (isPermissionError(fsErr)) {
           try {
-            handleFirestoreError(
-              error,
-              OperationType.CREATE,
-              'password_reset_requests'
-            );
+            handleFirestoreError(fsErr, OperationType.GET, directoryPath);
           } catch (wrapped) {
             onFatalError(wrapped as Error);
             return;
           }
         }
+        throw fsErr;
+      }
+
+      if (!dirSnap.exists()) {
+        setErrorMessage('No DakBox account found with this address.');
+        return;
+      }
+
+      const dirData = dirSnap.data() as UserDirectoryEntry;
+      const rawAuthEmail = (dirData.authEmail || '').trim();
+      const normalizedAuthEmail = rawAuthEmail.toLowerCase();
+
+      if (!normalizedAuthEmail || normalizedAuthEmail.endsWith(DAKBOX_DOMAIN)) {
         setErrorMessage(
-          'Unable to submit your recovery request right now. Please try again.'
+          'No Recovery Gmail is linked to this DakBox account yet.'
         );
-      } finally {
-        setSubmitting(false);
+        return;
       }
-      return;
-    }
 
-    // Method 2: Recover with Recovery Gmail
-    const gmailErr = validateRecoveryGmail(recoveryGmailInput);
-    if (gmailErr) {
-      setErrorMessage(gmailErr);
-      return;
-    }
-    const cleanRecoveryGmail = normalizeRecoveryGmail(recoveryGmailInput);
+      if (normalizedAuthEmail !== cleanRecoveryGmail) {
+        setErrorMessage(
+          'The Recovery Gmail you entered does not match this DakBox account!'
+        );
+        return;
+      }
 
-    setSubmitting(true);
-    try {
-      if (recoveryApiUrl) {
-        const response = await fetch(recoveryApiUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            email: cleanEmail,
-            method: 'recovery_gmail',
-            recoveryGmail: cleanRecoveryGmail,
-          }),
-        });
-
-        if (!response.ok) {
-          let apiMessage =
-            'Could not verify your Recovery Gmail. Please check your details and try again.';
-          try {
-            const data = (await response.json()) as {
-              message?: string;
-              error?: string;
-            };
-            if (data?.message) apiMessage = data.message;
-            else if (data?.error) apiMessage = data.error;
-          } catch {
-            // Keep default message
-          }
-          setErrorMessage(apiMessage);
-          return;
-        }
+      await sendPasswordResetEmail(auth, rawAuthEmail);
+      setSentInfo({
+        dakboxEmail: cleanDakboxEmail,
+        recoveryGmail: cleanRecoveryGmail,
+        authEmail: rawAuthEmail,
+      });
+      setResendCooldownUntil(Date.now() + RESEND_COOLDOWN_MS);
+    } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code)
+          : '';
+      if (code === 'auth/too-many-requests') {
+        setErrorMessage(
+          'Too many reset requests. Please wait a few minutes before trying again.'
+        );
+      } else if (code === 'auth/user-not-found') {
+        setErrorMessage(
+          'No authentication record was found for the Recovery Gmail linked to this account.'
+        );
+      } else if (code === 'auth/network-request-failed') {
+        setErrorMessage(
+          'Network error while sending the reset link. Check your connection and try again.'
+        );
       } else {
-        await addDoc(collection(db, 'password_reset_requests'), {
-          email: cleanEmail,
-          method: 'recovery_gmail',
-          recoveryGmailAttempt: cleanRecoveryGmail,
-          status: 'pending',
-          requestedAt: serverTimestamp(),
-        });
+        setErrorMessage(
+          'Could not send the password reset link right now. Please try again.'
+        );
       }
-
-      setSubmittedSuccess(true);
-    } catch (error) {
-      if (isPermissionError(error)) {
-        try {
-          handleFirestoreError(
-            error,
-            OperationType.CREATE,
-            'password_reset_requests'
-          );
-        } catch (wrapped) {
-          onFatalError(wrapped as Error);
-          return;
-        }
-      }
-      setErrorMessage(
-        'Unable to submit your recovery request right now. Please try again.'
-      );
     } finally {
       setSubmitting(false);
     }
   };
 
-  if (submittedSuccess) {
+  const handleResendResetLink = async () => {
+    if (!sentInfo || submitting || isResendCooling) return;
+    setErrorMessage(null);
+    setSubmitting(true);
+    try {
+      await sendPasswordResetEmail(auth, sentInfo.authEmail);
+      setResendCooldownUntil(Date.now() + RESEND_COOLDOWN_MS);
+    } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code)
+          : '';
+      if (code === 'auth/too-many-requests') {
+        setErrorMessage(
+          'Too many reset requests. Please wait a moment before trying again.'
+        );
+      } else {
+        setErrorMessage(
+          'Could not resend the password reset link. Please try again.'
+        );
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  if (sentInfo) {
     return (
-      <div className="mt-6 space-y-5">
+      <div className="mt-6 space-y-5 animate-dakbox-slide-up">
         <div className="flex items-start gap-3.5 rounded-2xl border border-emerald-200 dark:border-emerald-800/80 bg-emerald-50/80 dark:bg-emerald-950/50 p-5">
           <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-          <div className="space-y-1.5">
+          <div className="space-y-2 min-w-0">
             <h2
               id="dakbox-auth-modal-title"
               className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100"
             >
-              Recovery Request Received
+              Password Reset Link Sent
             </h2>
             <p className="text-sm leading-relaxed text-slate-700 dark:text-slate-300">
-              Recovery verification submitted! If your details match, your password reset will be processed.
+              A password reset link has been sent directly from Firebase to{' '}
+              <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 break-all">
+                {sentInfo.recoveryGmail}
+              </span>
+              . Please open your Gmail, click the link to set your new password,
+              and then come back to sign in using your DakBox email (
+              <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                {sentInfo.dakboxEmail}
+              </span>
+              ) and your new password.
             </p>
           </div>
         </div>
+
+        {errorMessage && (
+          <div
+            role="alert"
+            className="flex items-start gap-3 rounded-xl border border-red-200 dark:border-red-800/80 bg-red-50/90 dark:bg-red-950/50 p-3.5 text-sm text-red-800 dark:text-red-200"
+          >
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
+            <span className="leading-relaxed">{errorMessage}</span>
+          </div>
+        )}
 
         <div className="flex flex-col sm:flex-row gap-2.5">
           <button
@@ -272,13 +267,26 @@ export function PasswordRecoveryView({
 
           <button
             type="button"
-            onClick={() => {
-              setSubmittedSuccess(false);
-              setErrorMessage(null);
-            }}
-            className="min-h-[44px] inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-50 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white whitespace-nowrap"
+            disabled={submitting || isResendCooling}
+            onClick={() => void handleResendResetLink()}
+            className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-50 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white disabled:cursor-not-allowed disabled:opacity-55 whitespace-nowrap"
           >
-            Submit another request
+            {submitting ? (
+              <>
+                <Loader2 className="h-4 w-4 animate-spin" />
+                <span>Sending...</span>
+              </>
+            ) : isResendCooling ? (
+              <span className="inline-flex items-center gap-1.5 font-mono tabular-nums">
+                <Clock className="h-3.5 w-3.5" />
+                <span>Resend in {resendCooldownSeconds}s</span>
+              </span>
+            ) : (
+              <>
+                <RefreshCw className="h-4 w-4" />
+                <span>Resend Reset Link</span>
+              </>
+            )}
           </button>
         </div>
       </div>
@@ -302,50 +310,11 @@ export function PasswordRecoveryView({
           id="dakbox-auth-modal-title"
           className="mt-3 font-display text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100"
         >
-          Recover your DakBox account
+          Reset your DakBox password
         </h2>
         <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-          Choose your preferred recovery verification method below.
+          Confirm your DakBox address and Recovery Gmail to receive a Firebase password reset link.
         </p>
-      </div>
-
-      {/* Recovery Method Tabs */}
-      <div
-        role="tablist"
-        aria-label="Password recovery method"
-        className="grid grid-cols-2 gap-1 rounded-xl bg-slate-100 dark:bg-slate-800 p-1"
-      >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={method === 'recovery_key'}
-          disabled={submitting}
-          onClick={() => handleMethodSwitch('recovery_key')}
-          className={`min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
-            method === 'recovery_key'
-              ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-          }`}
-        >
-          <KeyRound className="h-3.5 w-3.5 shrink-0" />
-          <span>Recovery Key</span>
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          aria-selected={method === 'recovery_gmail'}
-          disabled={submitting}
-          onClick={() => handleMethodSwitch('recovery_gmail')}
-          className={`min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
-            method === 'recovery_gmail'
-              ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-          }`}
-        >
-          <Mail className="h-3.5 w-3.5 shrink-0" />
-          <span>Recovery Gmail</span>
-        </button>
       </div>
 
       {errorMessage && (
@@ -371,7 +340,7 @@ export function PasswordRecoveryView({
             <input
               id="recovery-dakbox-email"
               name="dakboxEmail"
-              type="email"
+              type="text"
               autoComplete="username"
               autoCapitalize="none"
               autoCorrect="off"
@@ -388,147 +357,44 @@ export function PasswordRecoveryView({
               className="block w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-10 pr-4 py-2.5 font-mono text-sm text-slate-900 dark:text-slate-100 placeholder:font-sans placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:border-blue-600 dark:focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50 dark:disabled:bg-slate-900"
             />
           </div>
+          <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+            Enter your full address or username (@dakbox.com is added automatically).
+          </p>
         </div>
 
-        {method === 'recovery_key' ? (
-          <>
-            <div>
-              <label
-                htmlFor="recovery-backup-key"
-                className="block text-sm font-medium text-slate-700 dark:text-slate-200"
-              >
-                Backup Recovery Key
-              </label>
-              <div className="relative mt-1.5">
-                <KeyRound className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
-                <input
-                  id="recovery-backup-key"
-                  name="recoveryKey"
-                  type="text"
-                  autoCapitalize="characters"
-                  autoCorrect="off"
-                  spellCheck={false}
-                  required
-                  maxLength={24}
-                  disabled={submitting}
-                  value={recoveryKeyInput}
-                  onChange={(e) => {
-                    setRecoveryKeyInput(e.target.value.toUpperCase());
-                    if (errorMessage) setErrorMessage(null);
-                  }}
-                  placeholder="DAK-XXXX-XXXX-XXXX"
-                  className="block w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-10 pr-4 py-2.5 font-mono text-sm uppercase tracking-wider text-slate-900 dark:text-slate-100 placeholder:normal-case placeholder:tracking-normal placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:border-blue-600 dark:focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50 dark:disabled:bg-slate-900"
-                />
-              </div>
-              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                Hashed locally with SHA-256 before verification.
-              </p>
-            </div>
-
-            <div>
-              <label
-                htmlFor="recovery-new-password"
-                className="block text-sm font-medium text-slate-700 dark:text-slate-200"
-              >
-                New Password
-              </label>
-              <div className="relative mt-1.5">
-                <Lock className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
-                <input
-                  id="recovery-new-password"
-                  name="newPassword"
-                  type={showPasswords ? 'text' : 'password'}
-                  autoComplete="new-password"
-                  required
-                  minLength={8}
-                  disabled={submitting}
-                  value={newPassword}
-                  onChange={(e) => {
-                    setNewPassword(e.target.value);
-                    if (errorMessage) setErrorMessage(null);
-                  }}
-                  placeholder="8+ chars, upper, lower & number"
-                  className="block w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-10 pr-11 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:border-blue-600 dark:focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50 dark:disabled:bg-slate-900"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPasswords((prev) => !prev)}
-                  aria-label={
-                    showPasswords ? 'Hide passwords' : 'Show passwords'
-                  }
-                  className="absolute right-2 top-1/2 -translate-y-1/2 flex h-9 w-9 items-center justify-center rounded-lg text-slate-400 dark:text-slate-500 transition-colors hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-700 dark:hover:text-slate-200"
-                >
-                  {showPasswords ? (
-                    <EyeOff className="h-4 w-4" />
-                  ) : (
-                    <Eye className="h-4 w-4" />
-                  )}
-                </button>
-              </div>
-            </div>
-
-            <PasswordRequirementsChecklist password={newPassword} />
-
-            <div>
-              <label
-                htmlFor="recovery-confirm-password"
-                className="block text-sm font-medium text-slate-700 dark:text-slate-200"
-              >
-                Confirm New Password
-              </label>
-              <div className="relative mt-1.5">
-                <Lock className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
-                <input
-                  id="recovery-confirm-password"
-                  name="confirmNewPassword"
-                  type={showPasswords ? 'text' : 'password'}
-                  autoComplete="new-password"
-                  required
-                  minLength={8}
-                  disabled={submitting}
-                  value={confirmNewPassword}
-                  onChange={(e) => {
-                    setConfirmNewPassword(e.target.value);
-                    if (errorMessage) setErrorMessage(null);
-                  }}
-                  placeholder="Re-enter your new password"
-                  className="block w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-10 pr-4 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:border-blue-600 dark:focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50 dark:disabled:bg-slate-900"
-                />
-              </div>
-            </div>
-          </>
-        ) : (
-          <div>
-            <label
-              htmlFor="recovery-gmail-input"
-              className="block text-sm font-medium text-slate-700 dark:text-slate-200"
-            >
-              Recovery Gmail
-            </label>
-            <div className="relative mt-1.5">
-              <Mail className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
-              <input
-                id="recovery-gmail-input"
-                name="recoveryGmail"
-                type="email"
-                autoComplete="email"
-                required
-                maxLength={RECOVERY_GMAIL_MAX_LENGTH}
-                disabled={submitting}
-                value={recoveryGmailInput}
-                onChange={(e) => {
-                  setRecoveryGmailInput(e.target.value);
-                  if (errorMessage) setErrorMessage(null);
-                }}
-                placeholder="example@gmail.com"
-                className="block w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-10 pr-4 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:border-blue-600 dark:focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50 dark:disabled:bg-slate-900"
-              />
-            </div>
-            <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-              Enter the Recovery Gmail address saved on your DakBox account.
-            </p>
+        <div>
+          <label
+            htmlFor="recovery-gmail-input"
+            className="block text-sm font-medium text-slate-700 dark:text-slate-200"
+          >
+            Recovery Gmail
+          </label>
+          <div className="relative mt-1.5">
+            <Mail className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
+            <input
+              id="recovery-gmail-input"
+              name="recoveryGmail"
+              type="email"
+              autoComplete="email"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              required
+              maxLength={RECOVERY_GMAIL_MAX_LENGTH}
+              disabled={submitting}
+              value={recoveryGmail}
+              onChange={(e) => {
+                setRecoveryGmail(e.target.value);
+                if (errorMessage) setErrorMessage(null);
+              }}
+              placeholder="yourname@gmail.com"
+              className="block w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-10 pr-4 py-2.5 font-mono text-sm text-slate-900 dark:text-slate-100 placeholder:font-sans placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:border-blue-600 dark:focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50 dark:disabled:bg-slate-900"
+            />
           </div>
-        )}
+          <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+            Must match the verified Recovery Gmail linked to your DakBox account.
+          </p>
+        </div>
 
         <button
           type="submit"
@@ -538,11 +404,11 @@ export function PasswordRecoveryView({
           {submitting ? (
             <>
               <Loader2 className="h-4 w-4 animate-spin" />
-              <span>Submitting verification...</span>
+              <span>Sending reset link...</span>
             </>
           ) : (
             <>
-              <span>Submit Recovery Request</span>
+              <span>Send Password Reset Link</span>
               <ArrowRight className="h-4 w-4" />
             </>
           )}

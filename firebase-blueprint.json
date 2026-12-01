@@ -25,6 +25,22 @@
           "minLength": 1,
           "maxLength": 80
         },
+        "authEmail": {
+          "type": "string",
+          "format": "email",
+          "description": "Firebase Authentication sign-in email (Recovery Gmail for new accounts or legacy @dakbox.com address).",
+          "minLength": 5,
+          "maxLength": 254,
+          "pattern": "^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$"
+        },
+        "pendingAuthEmail": {
+          "type": "string",
+          "format": "email",
+          "description": "Pending Recovery Gmail awaiting Firebase email link confirmation.",
+          "minLength": 5,
+          "maxLength": 254,
+          "pattern": "^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$"
+        },
         "isAlias": {
           "type": "boolean",
           "description": "True when this directory entry is a user-generated burner alias."
@@ -35,7 +51,7 @@
           "description": "Server timestamp when the account or alias was created."
         }
       },
-      "required": ["uid", "email", "displayName", "createdAt"]
+      "required": ["uid", "email", "displayName"]
     },
     "UserProfile": {
       "title": "UserProfile",
@@ -48,10 +64,18 @@
           "minLength": 1,
           "maxLength": 128
         },
-        "email": {
+        "dakboxEmail": {
           "type": "string",
           "format": "email",
           "description": "Full internal DakBox email address (e.g., rahim@dakbox.com).",
+          "minLength": 12,
+          "maxLength": 128,
+          "pattern": "^[a-z0-9._-]+@dakbox\\.com$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Legacy field for full internal DakBox email address on pre-migration accounts.",
           "minLength": 12,
           "maxLength": 128,
           "pattern": "^[a-z0-9._-]+@dakbox\\.com$"
@@ -106,23 +130,23 @@
         "recoveryGmail": {
           "type": "string",
           "format": "email",
-          "description": "External recovery email address (e.g., example@gmail.com) used strictly for account recovery.",
+          "description": "External Gmail address linked to Firebase Auth for email verification and password reset links.",
           "minLength": 5,
           "maxLength": 254,
           "pattern": "^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$"
         },
         "recoveryGmailVerified": {
           "type": "boolean",
-          "description": "Whether the user has verified ownership of their recoveryGmail address via 6-digit OTP."
+          "description": "Whether the user has verified ownership of their recoveryGmail address via Firebase email link."
         },
         "recoveryGmailVerifiedAt": {
           "type": "string",
           "format": "date-time",
-          "description": "Server timestamp when recoveryGmail was last verified via OTP."
+          "description": "Server timestamp when recoveryGmail was last verified via Firebase email link."
         },
         "recoveryKeyHash": {
           "type": "string",
-          "description": "SHA-256 hex digest of the user's 16-character ProtonMail-style backup recovery key.",
+          "description": "SHA-256 hex digest of the user's 16-character backup recovery key.",
           "minLength": 64,
           "maxLength": 64,
           "pattern": "^[a-f0-9]{64}$"
@@ -140,7 +164,6 @@
       },
       "required": [
         "uid",
-        "email",
         "displayName",
         "createdAt"
       ]
@@ -228,8 +251,8 @@
         },
         "type": {
           "type": "string",
-          "description": "Message classification for closed-loop DakBox mail.",
-          "enum": ["user_mail"]
+          "description": "Message classification for closed-loop DakBox mail (system_verify is reserved and forbidden on client creates).",
+          "enum": ["user_mail", "system_verify"]
         },
         "linkedDocId": {
           "type": "string",

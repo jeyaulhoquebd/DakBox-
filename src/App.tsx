@@ -23,6 +23,7 @@ function DakBoxShell() {
   const [directoryProfile, setDirectoryProfile] =
     useState<UserDirectoryEntry | null>(null);
   const [profileLoading, setProfileLoading] = useState(false);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [fatalError, setFatalError] = useState<Error | null>(null);
 
   if (fatalError) {
@@ -30,16 +31,53 @@ function DakBoxShell() {
   }
 
   const loadDirectoryProfile = async (currentUser: User) => {
-    const email = currentUser.email?.toLowerCase().trim();
-    if (!email) {
+    setProfileLoading(true);
+    const userDocPath = `users/${currentUser.uid}`;
+    let resolvedDakboxEmail = '';
+
+    try {
+      const userSnap = await getDoc(doc(db, 'users', currentUser.uid));
+      if (userSnap.exists()) {
+        const userData = userSnap.data() as {
+          dakboxEmail?: string;
+          email?: string;
+        };
+        resolvedDakboxEmail = (
+          userData.dakboxEmail ||
+          userData.email ||
+          ''
+        )
+          .toLowerCase()
+          .trim();
+      }
+    } catch (error) {
+      if (isPermissionError(error)) {
+        try {
+          handleFirestoreError(error, OperationType.GET, userDocPath);
+        } catch (wrapped) {
+          setFatalError(wrapped as Error);
+        }
+        setProfileLoading(false);
+        return;
+      }
+    }
+
+    if (!resolvedDakboxEmail && currentUser.email) {
+      const fallbackEmail = currentUser.email.toLowerCase().trim();
+      if (fallbackEmail.endsWith('@dakbox.com')) {
+        resolvedDakboxEmail = fallbackEmail;
+      }
+    }
+
+    if (!resolvedDakboxEmail) {
       setDirectoryProfile(null);
+      setProfileLoading(false);
       return;
     }
 
-    setProfileLoading(true);
-    const docPath = `user_directory/${email}`;
+    const docPath = `user_directory/${resolvedDakboxEmail}`;
     try {
-      const snap = await getDoc(doc(db, 'user_directory', email));
+      const snap = await getDoc(doc(db, 'user_directory', resolvedDakboxEmail));
       if (snap.exists()) {
         setDirectoryProfile(snap.data() as UserDirectoryEntry);
       } else {
@@ -64,6 +102,7 @@ function DakBoxShell() {
       setAuthReady(true);
 
       if (nextUser) {
+        setAuthNotice(null);
         if (!registrationHoldRef.current) {
           void loadDirectoryProfile(nextUser);
         }
@@ -91,6 +130,8 @@ function DakBoxShell() {
   if (!user || registrationHold) {
     return (
       <AuthPage
+        authNotice={authNotice}
+        onDismissAuthNotice={() => setAuthNotice(null)}
         onRegistrationStart={() => {
           registrationHoldRef.current = true;
           setRegistrationHold(true);
@@ -116,6 +157,7 @@ function DakBoxShell() {
       directoryProfile={directoryProfile}
       profileLoading={profileLoading}
       onProfileUpdated={(updated) => setDirectoryProfile(updated)}
+      onSignedOutWithNotice={(message) => setAuthNotice(message)}
     />
   );
 }

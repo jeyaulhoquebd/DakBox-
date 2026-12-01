@@ -28,7 +28,7 @@ export interface DakBoxEmail {
   previousFolder?: 'inbox' | 'sent' | 'vault' | null;
   isRead: boolean;
   isStarred: boolean;
-  type?: 'user_mail';
+  type?: 'user_mail' | 'system_verify';
   linkedDocId?: string;
   replyToId?: string;
   quotedText?: string;

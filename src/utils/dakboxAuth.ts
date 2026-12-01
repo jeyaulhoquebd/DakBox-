@@ -1,6 +1,8 @@
 import { Timestamp } from 'firebase/firestore';
 
 export const DAKBOX_DOMAIN = '@dakbox.com';
+export const SYSTEM_VERIFY_EMAIL = 'verify@dakbox.com';
+export const RESERVED_LOCAL_PARTS = ['verify'] as const;
 export const DISPLAY_NAME_MAX_LENGTH = 80;
 export const FIRST_NAME_MAX_LENGTH = 40;
 export const LAST_NAME_MAX_LENGTH = 40;
@@ -44,13 +46,16 @@ export interface UserDirectoryEntry {
   uid: string;
   email: string;
   displayName: string;
+  authEmail?: string;
+  pendingAuthEmail?: string;
   isAlias?: boolean;
   createdAt?: Timestamp | null;
 }
 
 export interface UserProfile {
   uid: string;
-  email: string;
+  dakboxEmail?: string;
+  email?: string;
   firstName?: string;
   lastName?: string;
   displayName: string;
@@ -67,6 +72,34 @@ export interface UserProfile {
   updatedAt?: Timestamp | null;
 }
 
+export function resolveUserDakBoxEmail(
+  userProfile: UserProfile | null | undefined,
+  directoryProfile: UserDirectoryEntry | null | undefined,
+  authEmailFallback: string | null | undefined
+): string {
+  const fromProfile = (userProfile?.dakboxEmail || userProfile?.email || '')
+    .toLowerCase()
+    .trim();
+  if (fromProfile) return fromProfile;
+
+  const fromDirectory = (directoryProfile?.email || '').toLowerCase().trim();
+  if (fromDirectory) return fromDirectory;
+
+  return (authEmailFallback || '').toLowerCase().trim();
+}
+
+export function maskEmailAddress(rawEmail: string): string {
+  const clean = rawEmail.trim().toLowerCase();
+  const atIdx = clean.indexOf('@');
+  if (atIdx <= 0) return clean;
+  const local = clean.slice(0, atIdx);
+  const domain = clean.slice(atIdx);
+  if (local.length <= 2) {
+    return `${local[0]}***${domain}`;
+  }
+  return `${local.slice(0, 2)}${'*'.repeat(Math.min(6, local.length - 2))}${domain}`;
+}
+
 export function normalizeUsernameInput(raw: string): string {
   const trimmed = raw.toLowerCase().trim();
   if (trimmed.endsWith(DAKBOX_DOMAIN)) {
@@ -77,6 +110,26 @@ export function normalizeUsernameInput(raw: string): string {
 
 export function buildDakBoxEmail(username: string): string {
   return `${username.toLowerCase().trim()}${DAKBOX_DOMAIN}`;
+}
+
+export function isReservedDakBoxEmail(rawEmailOrLocal: string): boolean {
+  const localPart = normalizeUsernameInput(rawEmailOrLocal);
+  return (RESERVED_LOCAL_PARTS as readonly string[]).includes(localPart);
+}
+
+export function isVerifiedSystemMail(email: {
+  type?: string;
+  senderEmail?: string;
+}): boolean {
+  return (
+    email.type === 'system_verify' &&
+    (email.senderEmail || '').trim().toLowerCase() === SYSTEM_VERIFY_EMAIL
+  );
+}
+
+export function containsExternalLinks(text: string): boolean {
+  if (!text) return false;
+  return /https?:\/\/[^\s<>"'`)\]]+/i.test(text);
 }
 
 export function validateUsername(rawUsername: string): string | null {
@@ -90,6 +143,9 @@ export function validateUsername(rawUsername: string): string | null {
   const localPart = normalizeUsernameInput(cleaned);
   if (!localPart) {
     return 'Please enter a username before @dakbox.com.';
+  }
+  if (isReservedDakBoxEmail(localPart)) {
+    return `${buildDakBoxEmail(localPart)} is a reserved DakBox system address.`;
   }
   if (!USERNAME_PATTERN.test(localPart)) {
     return 'Use only lowercase letters, numbers, dots (.), underscores (_), or hyphens (-).';
@@ -394,17 +450,23 @@ export function mapFirebaseAuthError(
 
   switch (code) {
     case 'auth/email-already-in-use':
-      return 'This @dakbox.com username is already taken. Choose another username or sign in.';
+      return mode === 'register'
+        ? 'This Recovery Gmail is already linked to another DakBox account.'
+        : 'This email address is already linked to another DakBox account.';
     case 'auth/invalid-email':
-      return 'Invalid username format. Use letters, numbers, dots, underscores, or hyphens.';
+      return mode === 'register'
+        ? 'Enter a valid Recovery Gmail address (e.g., example@gmail.com).'
+        : 'Invalid DakBox email or password.';
     case 'auth/weak-password':
       return 'Password is too weak. Please use at least 6 characters.';
     case 'auth/invalid-credential':
     case 'auth/wrong-password':
     case 'auth/user-not-found':
-      return 'Incorrect @dakbox.com username or password. Please try again.';
+      return 'Invalid DakBox email or password.';
     case 'auth/user-disabled':
       return 'This DakBox account has been disabled.';
+    case 'auth/requires-recent-login':
+      return 'For your security, please verify your current password to continue.';
     case 'auth/too-many-requests':
       return 'Too many attempts. Please wait a moment before trying again.';
     case 'auth/network-request-failed':

@@ -1,29 +1,33 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   createUserWithEmailAndPassword,
+  reload,
+  sendEmailVerification,
   signInWithEmailAndPassword,
   signOut,
   updateProfile,
 } from 'firebase/auth';
 import {
+  deleteField,
   doc,
   getDoc,
   serverTimestamp,
+  setDoc,
+  updateDoc,
   writeBatch,
 } from 'firebase/firestore';
 import {
   AlertCircle,
   ArrowLeft,
   ArrowRight,
-  Check,
   CheckCircle2,
-  Copy,
-  Download,
+  Clock,
   Eye,
   EyeOff,
   KeyRound,
   Loader2,
   Lock,
+  Mail,
   MailCheck,
   Moon,
   RefreshCw,
@@ -42,19 +46,18 @@ import {
   buildDakBoxEmail,
   buildFullDisplayName,
   DAKBOX_DOMAIN,
-  downloadRecoveryBackupFile,
   FIRST_NAME_MAX_LENGTH,
   GENDER_OPTIONS,
   GenderOption,
-  generateBackupRecoveryKey,
   generateUsernameCandidates,
-  hashRecoveryKey,
   isStrongPasswordValid,
   LAST_NAME_MAX_LENGTH,
   mapFirebaseAuthError,
   MONTH_OPTIONS,
   normalizeRecoveryGmail,
   normalizeUsernameInput,
+  RECOVERY_GMAIL_MAX_LENGTH,
+  UserDirectoryEntry,
   validateDobAndAge,
   validateFirstName,
   validateGender,
@@ -71,7 +74,6 @@ import {
 import { DakBoxLogo } from './DakBoxLogo';
 import { PasswordRecoveryView } from './PasswordRecoveryView';
 import { PasswordRequirementsChecklist } from './PasswordRequirementsChecklist';
-import { RecoveryGmailOtpVerifier } from './RecoveryGmailOtpVerifier';
 import { useDakBoxTheme } from '../contexts/ThemeContext';
 
 type AuthMode = 'login' | 'register';
@@ -80,6 +82,8 @@ type AddressSelection = 'suggestion0' | 'suggestion1' | 'custom';
 type AvailabilityStatus = 'idle' | 'checking' | 'available' | 'taken' | 'invalid' | 'error';
 
 interface AuthPageProps {
+  authNotice?: string | null;
+  onDismissAuthNotice?: () => void;
   onRegistrationStart?: () => void;
   onRegistrationCancel?: () => void;
   onRegistered?: () => void;
@@ -104,7 +108,7 @@ const STEP_META: Record<RegisterStep, { label: string; title: string; subtitle: 
   4: {
     label: 'Password',
     title: 'Secure your account',
-    subtitle: 'Create a strong password and add a Recovery Gmail for account recovery',
+    subtitle: 'Create a strong password and link your Recovery Gmail',
   },
 };
 
@@ -150,9 +154,9 @@ const FEATURE_HIGHLIGHTS = [
       'bg-emerald-50 text-emerald-600 border-emerald-200/80 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800/70',
   },
   {
-    title: 'Recovery Key & Gmail OTP',
+    title: 'Recovery Key & Verified Gmail',
     description:
-      'Back up your account with a 16-character SHA-256 Recovery Key and verified Recovery Gmail.',
+      'Back up your account with a 16-character SHA-256 Recovery Key and Firebase-verified Recovery Gmail.',
     icon: KeyRound,
     iconBg:
       'bg-cyan-50 text-cyan-700 border-cyan-200/80 dark:bg-cyan-950/60 dark:text-cyan-300 dark:border-cyan-800/70',
@@ -160,13 +164,15 @@ const FEATURE_HIGHLIGHTS = [
 ] as const;
 
 export function AuthPage({
+  authNotice,
+  onDismissAuthNotice,
   onRegistrationStart,
   onRegistrationCancel,
   onRegistered,
 }: AuthPageProps) {
   const { isDark, toggleTheme } = useDakBoxTheme();
-  const [authModalOpen, setAuthModalOpen] = useState(false);
-  const [mode, setMode] = useState<AuthMode>('register');
+  const [authModalOpen, setAuthModalOpen] = useState(Boolean(authNotice));
+  const [mode, setMode] = useState<AuthMode>(authNotice ? 'login' : 'register');
 
   // Login state
   const [loginUsername, setLoginUsername] = useState('');
@@ -209,20 +215,17 @@ export function AuthPage({
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showRegPassword, setShowRegPassword] = useState(false);
   const [recoveryGmail, setRecoveryGmail] = useState('');
-  const [verifiedRecoveryGmail, setVerifiedRecoveryGmail] = useState<
-    string | null
-  >(null);
 
-  // Final Recovery Key Backup Screen state
-  const [generatedRecoveryKey, setGeneratedRecoveryKey] = useState<string | null>(
-    null
-  );
-  const [createdAccountEmail, setCreatedAccountEmail] = useState('');
-  const [createdRecoveryGmail, setCreatedRecoveryGmail] = useState('');
-  const [recoveryKeySavedChecked, setRecoveryKeySavedChecked] = useState(false);
-  const [recoveryKeyCopied, setRecoveryKeyCopied] = useState(false);
-  const [recoveryBackupDownloaded, setRecoveryBackupDownloaded] =
-    useState(false);
+  // Verify Your Recovery Gmail Screen state
+  const [pendingVerification, setPendingVerification] = useState<{
+    dakboxEmail: string;
+    recoveryGmail: string;
+  } | null>(null);
+  const [checkingVerification, setCheckingVerification] = useState(false);
+  const [resendingVerification, setResendingVerification] = useState(false);
+  const [verificationNotice, setVerificationNotice] = useState<string | null>(null);
+  const [resendCooldownUntil, setResendCooldownUntil] = useState<number | null>(null);
+  const [verificationNowMs, setVerificationNowMs] = useState<number>(() => Date.now());
 
   // Submission & Errors
   const [submitting, setSubmitting] = useState(false);
@@ -235,17 +238,39 @@ export function AuthPage({
     throw fatalError;
   }
 
-  // Close auth modal on Escape when not submitting or on mandatory Recovery Key screen
+  useEffect(() => {
+    if (!authNotice) return;
+    setMode('login');
+    setAuthModalOpen(true);
+    setRecoveryViewOpen(false);
+    setErrorMessage(null);
+  }, [authNotice]);
+
+  // Close auth modal on Escape when not submitting or awaiting email verification
   useEffect(() => {
     if (!authModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !submitting && !generatedRecoveryKey) {
+      if (e.key === 'Escape' && !submitting && !pendingVerification) {
         setAuthModalOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [authModalOpen, submitting, generatedRecoveryKey]);
+  }, [authModalOpen, submitting, pendingVerification]);
+
+  // Tick 60s verification resend cooldown timer when active
+  useEffect(() => {
+    if (!resendCooldownUntil) return;
+    setVerificationNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      const current = Date.now();
+      setVerificationNowMs(current);
+      if (current >= resendCooldownUntil) {
+        setResendCooldownUntil(null);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [resendCooldownUntil]);
 
   // Tick 60s login brute-force lockout timer when active
   useEffect(() => {
@@ -260,6 +285,13 @@ export function AuthPage({
     }, 1000);
     return () => window.clearInterval(timer);
   }, [loginLockoutUntil]);
+
+  const isResendCooling = Boolean(
+    resendCooldownUntil && verificationNowMs < resendCooldownUntil
+  );
+  const resendCooldownSeconds = resendCooldownUntil
+    ? Math.max(0, Math.ceil((resendCooldownUntil - verificationNowMs) / 1000))
+    : 0;
 
   const isLoginLockedOut = Boolean(
     loginLockoutUntil && loginNowMs < loginLockoutUntil
@@ -289,9 +321,6 @@ export function AuthPage({
     .toLowerCase()}|${birthYear.trim()}`;
 
   const isPasswordPolicyMet = isStrongPasswordValid(regPassword);
-  const isStep4RecoveryGmailVerified =
-    Boolean(verifiedRecoveryGmail) &&
-    normalizeRecoveryGmail(recoveryGmail) === verifiedRecoveryGmail;
 
   const openAuthModal = (nextMode: AuthMode) => {
     setMode(nextMode);
@@ -534,6 +563,7 @@ export function AuthPage({
 
   const handleCreateAccount = async () => {
     setErrorMessage(null);
+    setVerificationNotice(null);
 
     const passwordPolicyError = validateStrongPassword(regPassword);
     if (passwordPolicyError) {
@@ -568,14 +598,6 @@ export function AuthPage({
     const cleanLastName = lastName.trim();
     const cleanDisplayName = buildFullDisplayName(cleanFirstName, cleanLastName);
     const cleanRecoveryGmail = normalizeRecoveryGmail(recoveryGmail);
-
-    if (!verifiedRecoveryGmail || cleanRecoveryGmail !== verifiedRecoveryGmail) {
-      setErrorMessage(
-        'Please verify your Recovery Gmail with the 6-digit OTP code before creating your account.'
-      );
-      return;
-    }
-
     const fullEmail = selectedFullEmail;
 
     if (!fullEmail) {
@@ -585,13 +607,32 @@ export function AuthPage({
     }
 
     setSubmitting(true);
+
+    try {
+      const stillAvailable = await checkDirectoryAvailable(selectedUsername);
+      if (!stillAvailable) {
+        setSubmitting(false);
+        setErrorMessage(
+          `${fullEmail} was just claimed. Please choose another address.`
+        );
+        setStep(3);
+        return;
+      }
+    } catch {
+      setSubmitting(false);
+      setErrorMessage(
+        'Could not verify address availability. Check your connection and try again.'
+      );
+      return;
+    }
+
     onRegistrationStart?.();
     let createdAuthUser = false;
 
     try {
       const userCredential = await createUserWithEmailAndPassword(
         auth,
-        fullEmail,
+        cleanRecoveryGmail,
         regPassword
       );
       createdAuthUser = true;
@@ -600,35 +641,31 @@ export function AuthPage({
         displayName: cleanDisplayName,
       });
 
-      const plainRecoveryKey = generateBackupRecoveryKey();
-      const recoveryKeyHash = await hashRecoveryKey(plainRecoveryKey);
-
       const uid = userCredential.user.uid;
       const directoryPath = `user_directory/${fullEmail}`;
       const userProfilePath = `users/${uid}`;
 
       try {
         const batch = writeBatch(db);
-        // Public lookup only (NO DOB/gender/recoveryGmail/recoveryKeyHash or private fields)
+        // Directory lookup with authEmail pointer for DakBox Sign-In & Password Reset
         batch.set(doc(db, 'user_directory', fullEmail), {
           uid,
           email: fullEmail,
           displayName: cleanDisplayName,
+          authEmail: cleanRecoveryGmail,
           createdAt: serverTimestamp(),
         });
         // Private profile strictly readable/writable by users/{uid} owner
         batch.set(doc(db, 'users', uid), {
           uid,
-          email: fullEmail,
+          dakboxEmail: fullEmail,
+          recoveryGmail: cleanRecoveryGmail,
           firstName: cleanFirstName,
           lastName: cleanLastName,
           displayName: cleanDisplayName,
           dob: dobResult.dob,
           gender: gender as GenderOption,
-          recoveryGmail: cleanRecoveryGmail,
-          recoveryGmailVerified: true,
-          recoveryGmailVerifiedAt: serverTimestamp(),
-          recoveryKeyHash,
+          recoveryGmailVerified: false,
           createdAt: serverTimestamp(),
         });
         await batch.commit();
@@ -649,12 +686,22 @@ export function AuthPage({
         throw firestoreErr;
       }
 
-      setCreatedAccountEmail(fullEmail);
-      setCreatedRecoveryGmail(cleanRecoveryGmail);
-      setGeneratedRecoveryKey(plainRecoveryKey);
-      setRecoveryKeySavedChecked(false);
-      setRecoveryKeyCopied(false);
-      setRecoveryBackupDownloaded(false);
+      try {
+        await sendEmailVerification(userCredential.user);
+        setResendCooldownUntil(Date.now() + 60 * 1000);
+        setVerificationNotice(
+          `Verification link sent to ${cleanRecoveryGmail}.`
+        );
+      } catch {
+        setErrorMessage(
+          'Your account was created, but sending the verification link hit a temporary limit. Click "Resend Verification Link" below.'
+        );
+      }
+
+      setPendingVerification({
+        dakboxEmail: fullEmail,
+        recoveryGmail: cleanRecoveryGmail,
+      });
     } catch (err) {
       if (createdAuthUser) {
         try {
@@ -670,27 +717,109 @@ export function AuthPage({
     }
   };
 
-  const handleCopyGeneratedKey = async () => {
-    if (!generatedRecoveryKey) return;
+  const handleCheckVerificationContinue = async () => {
+    if (!pendingVerification || checkingVerification || resendingVerification) {
+      return;
+    }
+    const currentUser = auth.currentUser;
+    if (!currentUser) {
+      setErrorMessage('Session expired. Please sign in again to verify.');
+      setPendingVerification(null);
+      onRegistrationCancel?.();
+      setMode('login');
+      return;
+    }
+
+    setErrorMessage(null);
+    setVerificationNotice(null);
+    setCheckingVerification(true);
+
     try {
-      await navigator.clipboard.writeText(generatedRecoveryKey);
-      setRecoveryKeyCopied(true);
-      window.setTimeout(() => setRecoveryKeyCopied(false), 2000);
+      await reload(currentUser);
+      const refreshedUser = auth.currentUser;
+      if (!refreshedUser?.emailVerified) {
+        setErrorMessage(
+          `Your Recovery Gmail (${pendingVerification.recoveryGmail}) is not verified yet. Open the Firebase link in your Gmail inbox (or Spam folder) and try again.`
+        );
+        return;
+      }
+
+      const userPath = `users/${refreshedUser.uid}`;
+      try {
+        await updateDoc(doc(db, 'users', refreshedUser.uid), {
+          recoveryGmailVerified: true,
+          recoveryGmailVerifiedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (fsErr) {
+        if (isPermissionError(fsErr)) {
+          try {
+            handleFirestoreError(fsErr, OperationType.UPDATE, userPath);
+          } catch (wrapped) {
+            setFatalError(wrapped as Error);
+            return;
+          }
+        }
+        throw fsErr;
+      }
+
+      setPendingVerification(null);
+      onRegistered?.();
     } catch {
       setErrorMessage(
-        'Clipboard access was blocked. Please use Download Backup (.txt) or copy the key manually.'
+        'Could not check your verification status right now. Please try again.'
       );
+    } finally {
+      setCheckingVerification(false);
     }
   };
 
-  const handleDownloadGeneratedBackup = () => {
-    if (!generatedRecoveryKey || !createdAccountEmail) return;
-    downloadRecoveryBackupFile(
-      createdAccountEmail,
-      generatedRecoveryKey,
-      createdRecoveryGmail || undefined
-    );
-    setRecoveryBackupDownloaded(true);
+  const handleResendVerificationLink = async () => {
+    if (
+      !pendingVerification ||
+      checkingVerification ||
+      resendingVerification ||
+      isResendCooling
+    ) {
+      return;
+    }
+    const currentUser = auth.currentUser;
+    if (!currentUser) {
+      setErrorMessage('Session expired. Please sign in again.');
+      setPendingVerification(null);
+      onRegistrationCancel?.();
+      setMode('login');
+      return;
+    }
+
+    setErrorMessage(null);
+    setVerificationNotice(null);
+    setResendingVerification(true);
+    try {
+      await sendEmailVerification(currentUser);
+      setResendCooldownUntil(Date.now() + 60 * 1000);
+      setVerificationNotice(
+        `A fresh verification link has been sent to ${pendingVerification.recoveryGmail}.`
+      );
+    } catch (err) {
+      setErrorMessage(mapFirebaseAuthError(err, 'register'));
+    } finally {
+      setResendingVerification(false);
+    }
+  };
+
+  const handleCancelPendingVerification = async () => {
+    if (checkingVerification || resendingVerification) return;
+    setErrorMessage(null);
+    setVerificationNotice(null);
+    try {
+      await signOut(auth);
+    } catch {
+      // Ignore signOut failure
+    }
+    setPendingVerification(null);
+    onRegistrationCancel?.();
+    setMode('login');
   };
 
   const handleRegisterFormSubmit = (e: React.FormEvent) => {
@@ -732,11 +861,126 @@ export function AuthPage({
     }
 
     const cleanUsername = normalizeUsernameInput(loginUsername);
-    const fullEmail = buildDakBoxEmail(cleanUsername);
+    const dakboxEmail = buildDakBoxEmail(cleanUsername);
+
+    const recordCredentialFailure = (customMsg?: string) => {
+      const nextAttempts = loginFailedAttempts + 1;
+      if (nextAttempts >= BRUTE_FORCE_MAX_ATTEMPTS) {
+        const until = Date.now() + BRUTE_FORCE_COOLDOWN_MS;
+        setLoginFailedAttempts(0);
+        setLoginLockoutUntil(until);
+        setLoginNowMs(Date.now());
+        setErrorMessage(
+          'Too many failed sign-in attempts (5/5). Locked for 60s before trying again.'
+        );
+      } else {
+        setLoginFailedAttempts(nextAttempts);
+        const remaining = BRUTE_FORCE_MAX_ATTEMPTS - nextAttempts;
+        setErrorMessage(
+          `${customMsg || 'Invalid DakBox email or password.'} (${remaining} ${
+            remaining === 1 ? 'attempt' : 'attempts'
+          } remaining before 60s cooldown.)`
+        );
+      }
+    };
 
     setSubmitting(true);
     try {
-      await signInWithEmailAndPassword(auth, fullEmail, loginPassword);
+      const dirPath = `user_directory/${dakboxEmail}`;
+      let dirSnap;
+      try {
+        dirSnap = await getDoc(doc(db, 'user_directory', dakboxEmail));
+      } catch (fsErr) {
+        if (isPermissionError(fsErr)) {
+          try {
+            handleFirestoreError(fsErr, OperationType.GET, dirPath);
+          } catch (wrapped) {
+            setFatalError(wrapped as Error);
+            return;
+          }
+        }
+        throw fsErr;
+      }
+
+      if (!dirSnap.exists()) {
+        recordCredentialFailure('Invalid DakBox email or password.');
+        return;
+      }
+
+      const dirData = dirSnap.data() as UserDirectoryEntry;
+      const loginEmail = (dirData.authEmail || dakboxEmail).trim().toLowerCase();
+      const pendingEmail = (dirData.pendingAuthEmail || '').trim().toLowerCase();
+
+      let signedInUser;
+      let promotedPendingAuth = false;
+
+      try {
+        const cred = await signInWithEmailAndPassword(
+          auth,
+          loginEmail,
+          loginPassword
+        );
+        signedInUser = cred.user;
+      } catch (primaryErr) {
+        if (pendingEmail && pendingEmail !== loginEmail) {
+          const pendingCred = await signInWithEmailAndPassword(
+            auth,
+            pendingEmail,
+            loginPassword
+          );
+          signedInUser = pendingCred.user;
+          promotedPendingAuth = true;
+        } else {
+          throw primaryErr;
+        }
+      }
+
+      if (promotedPendingAuth && signedInUser) {
+        const userRef = doc(db, 'users', signedInUser.uid);
+        const [userSnap] = await Promise.all([getDoc(userRef)]);
+        await updateDoc(doc(db, 'user_directory', dakboxEmail), {
+          authEmail: pendingEmail,
+          pendingAuthEmail: deleteField(),
+        });
+        if (userSnap.exists()) {
+          await updateDoc(userRef, {
+            recoveryGmail: pendingEmail,
+            recoveryGmailVerified: true,
+            recoveryGmailVerifiedAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await setDoc(userRef, {
+            uid: signedInUser.uid,
+            dakboxEmail,
+            displayName: (dirData.displayName || dakboxEmail).slice(0, 80),
+            recoveryGmail: pendingEmail,
+            recoveryGmailVerified: true,
+            recoveryGmailVerifiedAt: serverTimestamp(),
+            createdAt: serverTimestamp(),
+          });
+        }
+      } else if (
+        signedInUser &&
+        signedInUser.emailVerified &&
+        signedInUser.email &&
+        !signedInUser.email.toLowerCase().endsWith(DAKBOX_DOMAIN)
+      ) {
+        try {
+          const userRef = doc(db, 'users', signedInUser.uid);
+          const userSnap = await getDoc(userRef);
+          if (userSnap.exists() && !userSnap.data()?.recoveryGmailVerified) {
+            await updateDoc(userRef, {
+              recoveryGmailVerified: true,
+              recoveryGmailVerifiedAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        } catch {
+          // MailboxHome also syncs emailVerified if needed
+        }
+      }
+
       setLoginFailedAttempts(0);
       setLoginLockoutUntil(null);
     } catch (err) {
@@ -751,24 +995,7 @@ export function AuthPage({
         code === 'auth/too-many-requests';
 
       if (isCredentialFailure) {
-        const nextAttempts = loginFailedAttempts + 1;
-        if (nextAttempts >= BRUTE_FORCE_MAX_ATTEMPTS) {
-          const until = Date.now() + BRUTE_FORCE_COOLDOWN_MS;
-          setLoginFailedAttempts(0);
-          setLoginLockoutUntil(until);
-          setLoginNowMs(Date.now());
-          setErrorMessage(
-            'Too many failed sign-in attempts (5/5). Locked for 60s before trying again.'
-          );
-        } else {
-          setLoginFailedAttempts(nextAttempts);
-          const remaining = BRUTE_FORCE_MAX_ATTEMPTS - nextAttempts;
-          setErrorMessage(
-            `${mapFirebaseAuthError(err, 'login')} (${remaining} ${
-              remaining === 1 ? 'attempt' : 'attempts'
-            } remaining before 60s cooldown.)`
-          );
-        }
+        recordCredentialFailure(mapFirebaseAuthError(err, 'login'));
       } else {
         setErrorMessage(mapFirebaseAuthError(err, 'login'));
       }
@@ -1152,7 +1379,7 @@ export function AuthPage({
           <div
             className="fixed inset-0 bg-slate-900/45 dark:bg-black/65 backdrop-blur-sm animate-dakbox-fade"
             onClick={() => {
-              if (!submitting && !generatedRecoveryKey) {
+              if (!submitting && !pendingVerification) {
                 setAuthModalOpen(false);
               }
             }}
@@ -1168,7 +1395,7 @@ export function AuthPage({
                   DakBox
                 </span>
               </div>
-              {!generatedRecoveryKey && (
+              {!pendingVerification && (
                 <button
                   type="button"
                   disabled={submitting}
@@ -1181,28 +1408,42 @@ export function AuthPage({
               )}
             </div>
 
-            {generatedRecoveryKey ? (
-              <div className="mt-6 space-y-5">
+            {pendingVerification ? (
+              <div className="mt-6 space-y-5 animate-dakbox-slide-up">
                 <div className="flex items-start gap-3.5">
                   <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-400">
-                    <KeyRound className="h-5 w-5" />
+                    <MailCheck className="h-5 w-5" />
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <h2
                       id="dakbox-auth-modal-title"
                       className="font-display text-xl sm:text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100"
                     >
-                      Save Your Backup Recovery Key
+                      Verify Your Recovery Gmail
                     </h2>
-                    <p className="mt-1 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
-                      Your{' '}
-                      <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
-                        {createdAccountEmail}
-                      </span>{' '}
-                      account is ready. Save this one-time key safely—DakBox only stores a SHA-256 hash and cannot display it again.
+                    <p className="mt-1.5 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
+                      Firebase sent a verification link to{' '}
+                      <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 break-all">
+                        {pendingVerification.recoveryGmail}
+                      </span>
+                      . Click that link in your Gmail inbox to activate{' '}
+                      <span className="font-mono font-medium text-slate-800 dark:text-slate-200">
+                        {pendingVerification.dakboxEmail}
+                      </span>
+                      .
                     </p>
                   </div>
                 </div>
+
+                {verificationNotice && !errorMessage && (
+                  <div
+                    role="status"
+                    className="flex items-start gap-2.5 rounded-xl border border-emerald-200 dark:border-emerald-800/80 bg-emerald-50/90 dark:bg-emerald-950/50 p-3.5 text-sm text-emerald-800 dark:text-emerald-200"
+                  >
+                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    <span className="leading-relaxed">{verificationNotice}</span>
+                  </div>
+                )}
 
                 {errorMessage && (
                   <div
@@ -1214,84 +1455,74 @@ export function AuthPage({
                   </div>
                 )}
 
-                <div className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/60 p-5 space-y-3.5">
-                  <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-                    <span className="font-medium text-slate-700 dark:text-slate-200">
-                      Backup Recovery Key
-                    </span>
-                    <span className="font-mono">SHA-256 protected</span>
-                  </div>
-
-                  <div className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-4 py-3.5 text-center shadow-2xs">
-                    <code className="font-mono text-lg sm:text-xl font-bold tracking-wider text-slate-900 dark:text-slate-100 select-all">
-                      {generatedRecoveryKey}
-                    </code>
-                  </div>
-
-                  <div className="flex flex-col sm:flex-row gap-2.5">
-                    <button
-                      type="button"
-                      onClick={() => void handleCopyGeneratedKey()}
-                      className="flex-1 min-h-[42px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2 text-sm font-semibold text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-50 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white whitespace-nowrap"
-                    >
-                      {recoveryKeyCopied ? (
-                        <>
-                          <Check className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-                          <span className="text-emerald-700 dark:text-emerald-300">Copied Key</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="h-4 w-4" />
-                          <span>Copy Key</span>
-                        </>
-                      )}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={handleDownloadGeneratedBackup}
-                      className="flex-1 min-h-[42px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2 text-sm font-semibold text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-50 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white whitespace-nowrap"
-                    >
-                      {recoveryBackupDownloaded ? (
-                        <>
-                          <Check className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-                          <span className="text-emerald-700 dark:text-emerald-300">
-                            Backup Downloaded
-                          </span>
-                        </>
-                      ) : (
-                        <>
-                          <Download className="h-4 w-4" />
-                          <span>Download Backup (.txt)</span>
-                        </>
-                      )}
-                    </button>
-                  </div>
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/60 p-4 text-xs leading-relaxed text-slate-600 dark:text-slate-300 space-y-1.5">
+                  <p className="font-semibold text-slate-800 dark:text-slate-100">
+                    Next steps:
+                  </p>
+                  <p>1. Open your Gmail inbox (check Spam or Promotions if needed).</p>
+                  <p>2. Click the Firebase email verification link.</p>
+                  <p>3. Come back here and click the Continue button below.</p>
                 </div>
 
-                <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-3 text-sm text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-50/70 dark:hover:bg-slate-800/70 select-none">
-                  <input
-                    type="checkbox"
-                    checked={recoveryKeySavedChecked}
-                    onChange={(e) =>
-                      setRecoveryKeySavedChecked(e.target.checked)
-                    }
-                    className="mt-0.5 h-4 w-4 rounded border-slate-300 dark:border-slate-600 accent-blue-600 shrink-0"
-                  />
-                  <span className="font-medium text-slate-800 dark:text-slate-200">
-                    I have safely saved my Recovery Key
-                  </span>
-                </label>
+                <div className="space-y-2.5">
+                  <button
+                    type="button"
+                    disabled={checkingVerification || resendingVerification}
+                    onClick={() => void handleCheckVerificationContinue()}
+                    className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-6 py-3 text-sm font-semibold text-white shadow-sm shadow-blue-600/20 transition-all hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+                  >
+                    {checkingVerification ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        <span>Checking verification...</span>
+                      </>
+                    ) : (
+                      <>
+                        <span>I&apos;ve Clicked the Link — Continue</span>
+                        <ArrowRight className="h-4 w-4" />
+                      </>
+                    )}
+                  </button>
 
-                <button
-                  type="button"
-                  disabled={!recoveryKeySavedChecked}
-                  onClick={() => onRegistered?.()}
-                  className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-6 py-3 text-sm font-semibold text-white shadow-sm shadow-blue-600/20 transition-all hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
-                >
-                  <span>Continue to DakBox</span>
-                  <ArrowRight className="h-4 w-4" />
-                </button>
+                  <button
+                    type="button"
+                    disabled={
+                      checkingVerification ||
+                      resendingVerification ||
+                      isResendCooling
+                    }
+                    onClick={() => void handleResendVerificationLink()}
+                    className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2 text-sm font-semibold text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-50 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white disabled:cursor-not-allowed disabled:opacity-55 whitespace-nowrap"
+                  >
+                    {resendingVerification ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        <span>Resending link...</span>
+                      </>
+                    ) : isResendCooling ? (
+                      <span className="inline-flex items-center gap-1.5 font-mono tabular-nums">
+                        <Clock className="h-4 w-4" />
+                        <span>Resend Verification Link ({resendCooldownSeconds}s)</span>
+                      </span>
+                    ) : (
+                      <>
+                        <RefreshCw className="h-4 w-4" />
+                        <span>Resend Verification Link</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                <div className="pt-2 border-t border-slate-100 dark:border-slate-800 text-center">
+                  <button
+                    type="button"
+                    disabled={checkingVerification || resendingVerification}
+                    onClick={() => void handleCancelPendingVerification()}
+                    className="text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 hover:underline disabled:opacity-50"
+                  >
+                    Sign out and use another account
+                  </button>
+                </div>
               </div>
             ) : recoveryViewOpen ? (
               <PasswordRecoveryView
@@ -1880,24 +2111,35 @@ export function AuthPage({
                       </label>
 
                       <div className="border-t border-slate-200/80 dark:border-slate-800 pt-4">
-                        <RecoveryGmailOtpVerifier
-                          idPrefix="signup"
-                          emailValue={recoveryGmail}
-                          onEmailChange={(val) => {
-                            setRecoveryGmail(val);
-                            if (errorMessage) setErrorMessage(null);
-                          }}
-                          verifiedEmail={verifiedRecoveryGmail}
-                          onVerified={(verified) => {
-                            setVerifiedRecoveryGmail(verified);
-                            if (errorMessage) setErrorMessage(null);
-                          }}
-                          onVerificationCleared={() =>
-                            setVerifiedRecoveryGmail(null)
-                          }
-                          disabled={submitting}
-                          helperText="Required for account recovery. Click Send Verification Code and enter the 6-digit OTP before creating your account."
-                        />
+                        <label
+                          htmlFor="dakbox-signup-recovery-gmail"
+                          className="block text-sm font-medium text-slate-700 dark:text-slate-300"
+                        >
+                          Recovery Gmail{' '}
+                          <span className="text-red-600 dark:text-red-400">*</span>
+                        </label>
+                        <div className="relative mt-1.5">
+                          <Mail className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
+                          <input
+                            id="dakbox-signup-recovery-gmail"
+                            name="recoveryGmail"
+                            type="email"
+                            autoComplete="email"
+                            required
+                            maxLength={RECOVERY_GMAIL_MAX_LENGTH}
+                            disabled={submitting}
+                            value={recoveryGmail}
+                            onChange={(e) => {
+                              setRecoveryGmail(e.target.value);
+                              if (errorMessage) setErrorMessage(null);
+                            }}
+                            placeholder="example@gmail.com"
+                            className="block w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-10 pr-4 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50 dark:disabled:bg-slate-900"
+                          />
+                        </div>
+                        <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                          We&apos;ll send a Firebase verification link to this Gmail address to verify ownership and enable password resets.
+                        </p>
                       </div>
 
                       <div className="pt-2 flex items-center justify-between gap-3">
@@ -1918,8 +2160,8 @@ export function AuthPage({
                           type="submit"
                           disabled={
                             submitting ||
-                            !isStep4RecoveryGmailVerified ||
-                            !isPasswordPolicyMet
+                            !isPasswordPolicyMet ||
+                            !recoveryGmail.trim()
                           }
                           className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-6 py-2.5 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
                         >
@@ -1950,7 +2192,7 @@ export function AuthPage({
                     Sign in to DakBox
                   </h2>
                   <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400">
-                    Enter your DakBox username and password to open your mailbox.
+                    Enter your DakBox email and password to open your mailbox.
                   </p>
                 </div>
 
@@ -1967,6 +2209,28 @@ export function AuthPage({
                       </span>{' '}
                       before trying again.
                     </span>
+                  </div>
+                )}
+
+                {authNotice && !isLoginLockedOut && (
+                  <div
+                    role="status"
+                    className="mt-5 flex items-start justify-between gap-3 rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/90 dark:bg-emerald-950/50 p-3.5 text-sm text-emerald-900 dark:text-emerald-200"
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                      <span className="leading-relaxed">{authNotice}</span>
+                    </div>
+                    {onDismissAuthNotice && (
+                      <button
+                        type="button"
+                        onClick={onDismissAuthNotice}
+                        aria-label="Dismiss notice"
+                        className="text-emerald-700 dark:text-emerald-300 hover:text-emerald-900 dark:hover:text-emerald-100 shrink-0"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -1990,7 +2254,7 @@ export function AuthPage({
                       htmlFor="dakbox-username"
                       className="block text-sm font-medium text-slate-700 dark:text-slate-300"
                     >
-                      Username
+                      DakBox Email
                     </label>
                     <div className="mt-1.5 flex items-stretch rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 transition-colors focus-within:border-blue-600 focus-within:ring-2 focus-within:ring-blue-600/15 overflow-hidden">
                       <input

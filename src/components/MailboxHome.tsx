@@ -1,8 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { signOut, updateProfile, User as FirebaseUser } from 'firebase/auth';
+import {
+  EmailAuthProvider,
+  reauthenticateWithCredential,
+  reload,
+  sendEmailVerification,
+  signOut,
+  updateProfile,
+  User as FirebaseUser,
+  verifyBeforeUpdateEmail,
+} from 'firebase/auth';
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   onSnapshot,
@@ -17,11 +27,14 @@ import {
 import EmojiPicker, { EmojiClickData, Theme } from 'emoji-picker-react';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowLeft,
+  ArrowRight,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   Columns2,
   Copy,
   Flame,
@@ -33,6 +46,8 @@ import {
   Lock,
   LockOpen,
   LogOut,
+  Mail,
+  MailCheck,
   Menu,
   Moon,
   Pencil,
@@ -62,14 +77,23 @@ import {
   BRUTE_FORCE_COOLDOWN_MS,
   BRUTE_FORCE_MAX_ATTEMPTS,
   buildDakBoxEmail,
+  containsExternalLinks,
   DAKBOX_DOMAIN,
   DISPLAY_NAME_MAX_LENGTH,
   generateRandomAliasLocalPart,
   hashVaultPin,
+  isReservedDakBoxEmail,
+  isVerifiedSystemMail,
+  mapFirebaseAuthError,
+  normalizeRecoveryGmail,
   normalizeUsernameInput,
+  RECOVERY_GMAIL_MAX_LENGTH,
+  resolveUserDakBoxEmail,
+  SYSTEM_VERIFY_EMAIL,
   UserDirectoryEntry,
   UserProfile,
   validateDisplayName,
+  validateRecoveryGmail,
   validateUsername,
 } from '../utils/dakboxAuth';
 import {
@@ -77,10 +101,13 @@ import {
   isPermissionError,
   OperationType,
 } from '../utils/firestoreErrors';
-import { ComposeModal, SentEmailPayload } from './ComposeModal';
+import {
+  ComposeModal,
+  hasStoredComposeDraft,
+  SentEmailPayload,
+} from './ComposeModal';
 import { AccountSecurityModal } from './AccountSecurityModal';
 import { DakBoxLogo } from './DakBoxLogo';
-import { RecoveryGmailOtpVerifier } from './RecoveryGmailOtpVerifier';
 import { useDakBoxTheme } from '../contexts/ThemeContext';
 
 interface MailboxHomeProps {
@@ -88,6 +115,7 @@ interface MailboxHomeProps {
   directoryProfile: UserDirectoryEntry | null;
   profileLoading: boolean;
   onProfileUpdated: (profile: UserDirectoryEntry) => void;
+  onSignedOutWithNotice?: (message: string) => void;
 }
 
 function formatEmailTimestamp(date: Date | null): string {
@@ -214,6 +242,7 @@ export function MailboxHome({
   directoryProfile,
   profileLoading,
   onProfileUpdated,
+  onSignedOutWithNotice,
 }: MailboxHomeProps) {
   const { isDark, toggleTheme } = useDakBoxTheme();
   const [desktopSplitView, setDesktopSplitView] = useState<boolean>(() => {
@@ -231,6 +260,9 @@ export function MailboxHome({
   const [searchQuery, setSearchQuery] = useState('');
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [composeOpen, setComposeOpen] = useState(false);
+  const [hasComposeDraft, setHasComposeDraft] = useState<boolean>(() =>
+    hasStoredComposeDraft(firebaseUser.uid)
+  );
 
   // Profile display name editing state
   const [editingName, setEditingName] = useState(false);
@@ -255,8 +287,15 @@ export function MailboxHome({
 
   // Mandatory Recovery Gmail verification gate state
   const [gateGmailInput, setGateGmailInput] = useState('');
-  const [gateSaving, setGateSaving] = useState(false);
+  const [gatePasswordInput, setGatePasswordInput] = useState('');
+  const [gateChecking, setGateChecking] = useState(false);
+  const [gateResending, setGateResending] = useState(false);
+  const [gateNotice, setGateNotice] = useState<string | null>(null);
   const [gateError, setGateError] = useState<string | null>(null);
+  const [gateLegacyLinkSentTo, setGateLegacyLinkSentTo] = useState<string | null>(null);
+  const [authEmailVerifiedSynced, setAuthEmailVerifiedSynced] = useState(false);
+  const [gateResendUntil, setGateResendUntil] = useState<number | null>(null);
+  const [gateNowMs, setGateNowMs] = useState<number>(() => Date.now());
   const gateInitializedRef = useRef(false);
 
   // Top-right user menu & Account & Security modal state
@@ -338,6 +377,10 @@ export function MailboxHome({
   // Unsend confirmation state
   const [unsendTarget, setUnsendTarget] = useState<DakBoxEmail | null>(null);
   const [unsendingId, setUnsendingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setHasComposeDraft(hasStoredComposeDraft(firebaseUser.uid));
+  }, [firebaseUser.uid]);
 
   useEffect(() => {
     try {
@@ -495,6 +538,9 @@ export function MailboxHome({
 
   useEffect(() => {
     gateInitializedRef.current = false;
+    setAuthEmailVerifiedSynced(false);
+    setGateLegacyLinkSentTo(null);
+    setGatePasswordInput('');
 
     if (!firebaseUser?.uid) {
       setUserProfile(null);
@@ -555,9 +601,70 @@ export function MailboxHome({
     gateInitializedRef.current = true;
     setGateGmailInput(userProfile?.recoveryGmail ?? '');
     setGateError(null);
+    setGateNotice(null);
   }, [userProfileLoading, userProfile?.recoveryGmail]);
 
-  const isRecoveryGmailVerified = Boolean(userProfile?.recoveryGmailVerified);
+  useEffect(() => {
+    if (!gateResendUntil) return;
+    setGateNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      const current = Date.now();
+      setGateNowMs(current);
+      if (current >= gateResendUntil) {
+        setGateResendUntil(null);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [gateResendUntil]);
+
+  const currentAuthEmail = (
+    auth.currentUser?.email ||
+    firebaseUser.email ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
+  const isLegacyDakboxAuthUser = Boolean(
+    !currentAuthEmail || currentAuthEmail.endsWith(DAKBOX_DOMAIN)
+  );
+  const isAuthEmailVerified = Boolean(
+    auth.currentUser?.emailVerified ||
+      firebaseUser.emailVerified ||
+      authEmailVerifiedSynced
+  );
+
+  useEffect(() => {
+    if (
+      userProfileLoading ||
+      !userProfile ||
+      userProfile.recoveryGmailVerified ||
+      isLegacyDakboxAuthUser ||
+      !isAuthEmailVerified ||
+      !currentAuthEmail
+    ) {
+      return;
+    }
+
+    void updateDoc(doc(db, 'users', firebaseUser.uid), {
+      recoveryGmail: currentAuthEmail,
+      recoveryGmailVerified: true,
+      recoveryGmailVerifiedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    }).catch(() => {
+      // Gate allows manual retry if auto-sync fails
+    });
+  }, [
+    userProfileLoading,
+    userProfile,
+    firebaseUser.uid,
+    isLegacyDakboxAuthUser,
+    isAuthEmailVerified,
+    currentAuthEmail,
+  ]);
+
+  const isRecoveryGmailVerified = Boolean(
+    !isLegacyDakboxAuthUser && isAuthEmailVerified
+  );
 
   useEffect(() => {
     if (!firebaseUser?.uid || !isRecoveryGmailVerified) {
@@ -610,7 +717,12 @@ export function MailboxHome({
                 : null,
             isRead: Boolean(data.isRead),
             isStarred: Boolean(data.isStarred),
-            type: data.type === 'user_mail' ? 'user_mail' : undefined,
+            type:
+              data.type === 'system_verify'
+                ? 'system_verify'
+                : data.type === 'user_mail'
+                  ? 'user_mail'
+                  : undefined,
             linkedDocId:
               typeof data.linkedDocId === 'string'
                 ? data.linkedDocId
@@ -753,9 +865,16 @@ export function MailboxHome({
     throw fatalError;
   }
 
-  const emailAddress = (firebaseUser.email || '').toLowerCase();
+  const emailAddress = resolveUserDakBoxEmail(
+    userProfile,
+    directoryProfile,
+    firebaseUser.email
+  );
   const effectiveDisplayName =
-    directoryProfile?.displayName || firebaseUser.displayName || emailAddress;
+    userProfile?.displayName ||
+    directoryProfile?.displayName ||
+    firebaseUser.displayName ||
+    emailAddress;
   const userAliases = useMemo(
     () => userProfile?.aliases ?? [],
     [userProfile?.aliases]
@@ -810,6 +929,11 @@ export function MailboxHome({
 
     const handleGlobalShortcut = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
+      const isSearchFocused = Boolean(
+        target &&
+          (target === desktopSearchInputRef.current ||
+            target === mobileSearchInputRef.current)
+      );
       const isTypingTarget = Boolean(
         target &&
           (target.tagName === 'INPUT' ||
@@ -828,7 +952,40 @@ export function MailboxHome({
         confirmEmptyTrashOpen;
 
       if (e.key === 'Escape') {
-        if (hasBlockingModal) return;
+        if (isSearchFocused && target) {
+          target.blur();
+          return;
+        }
+        // ComposeModal and AccountSecurityModal manage their own Escape handlers
+        if (composeOpen || securityModalOpen) return;
+
+        if (confirmEmptyTrashOpen) {
+          if (!emptyingTrash) setConfirmEmptyTrashOpen(false);
+          return;
+        }
+        if (unsendTarget) {
+          if (unsendingId !== unsendTarget.id) setUnsendTarget(null);
+          return;
+        }
+        if (editingEmail) {
+          if (showEditEmojiPicker) {
+            setShowEditEmojiPicker(false);
+          } else if (!editSaving) {
+            setEditingEmail(null);
+          }
+          return;
+        }
+        if (vaultModalMode) {
+          if (!vaultPinSaving) {
+            setVaultModalMode(null);
+            setVaultPinError(null);
+          }
+          return;
+        }
+        if (aliasesModalOpen) {
+          if (!savingAlias && !burningAlias) setAliasesModalOpen(false);
+          return;
+        }
         if (showReactionEmojiPicker) {
           setShowReactionEmojiPicker(false);
           return;
@@ -882,10 +1039,17 @@ export function MailboxHome({
     composeOpen,
     securityModalOpen,
     aliasesModalOpen,
+    savingAlias,
+    burningAlias,
     vaultModalMode,
+    vaultPinSaving,
     editingEmail,
+    editSaving,
+    showEditEmojiPicker,
     unsendTarget,
+    unsendingId,
     confirmEmptyTrashOpen,
+    emptyingTrash,
     showReactionEmojiPicker,
     showReplyEmojiPicker,
     userMenuOpen,
@@ -1045,6 +1209,10 @@ export function MailboxHome({
     }
 
     const cleanLocal = normalizeUsernameInput(raw);
+    if (isReservedDakBoxEmail(cleanLocal)) {
+      setAliasError(`${SYSTEM_VERIFY_EMAIL} is a reserved DakBox system address.`);
+      return;
+    }
     const aliasEmail = buildDakBoxEmail(cleanLocal);
 
     if (aliasEmail === emailAddress || userAliases.includes(aliasEmail)) {
@@ -1101,7 +1269,7 @@ export function MailboxHome({
       } else {
         batch.set(userRef, {
           uid: firebaseUser.uid,
-          email: emailAddress,
+          dakboxEmail: emailAddress,
           displayName: (effectiveDisplayName || emailAddress)
             .trim()
             .slice(0, DISPLAY_NAME_MAX_LENGTH),
@@ -1157,7 +1325,7 @@ export function MailboxHome({
       } else {
         batch.set(userRef, {
           uid: firebaseUser.uid,
-          email: emailAddress,
+          dakboxEmail: emailAddress,
           displayName: (effectiveDisplayName || emailAddress)
             .trim()
             .slice(0, DISPLAY_NAME_MAX_LENGTH),
@@ -1239,7 +1407,7 @@ export function MailboxHome({
         } else {
           await setDoc(userRef, {
             uid: firebaseUser.uid,
-            email: emailAddress,
+            dakboxEmail: emailAddress,
             displayName: (effectiveDisplayName || emailAddress)
               .trim()
               .slice(0, DISPLAY_NAME_MAX_LENGTH),
@@ -2052,9 +2220,15 @@ export function MailboxHome({
 
     const chosenFrom =
       replyFromEmail &&
+      !isReservedDakBoxEmail(replyFromEmail) &&
       (replyFromEmail === emailAddress || userAliases.includes(replyFromEmail))
         ? replyFromEmail
         : emailAddress;
+    if (chosenFrom === SYSTEM_VERIFY_EMAIL || isReservedDakBoxEmail(chosenFrom)) {
+      setReplyError('System verification addresses cannot be used to send messages.');
+      setReplySending(false);
+      return;
+    }
     const isUsingAlias = chosenFrom !== emailAddress;
     const cleanSenderName = isUsingAlias
       ? 'Anonymous Alias'
@@ -2176,16 +2350,23 @@ export function MailboxHome({
           displayName: cleanName,
         });
       } else {
+        const externalAuthEmail =
+          firebaseUser.email &&
+          !firebaseUser.email.toLowerCase().endsWith(DAKBOX_DOMAIN)
+            ? firebaseUser.email.toLowerCase()
+            : undefined;
         await setDoc(doc(db, 'user_directory', emailAddress), {
           uid: firebaseUser.uid,
           email: emailAddress,
           displayName: cleanName,
+          ...(externalAuthEmail ? { authEmail: externalAuthEmail } : {}),
           createdAt: serverTimestamp(),
         });
         onProfileUpdated({
           uid: firebaseUser.uid,
           email: emailAddress,
           displayName: cleanName,
+          ...(externalAuthEmail ? { authEmail: externalAuthEmail } : {}),
           createdAt: null,
         });
       }
@@ -2209,21 +2390,55 @@ export function MailboxHome({
     }
   };
 
-  const handleCompleteMandatoryVerification = async (verifiedGmail: string) => {
-    if (gateSaving) return;
+  const isGateResendCooling = Boolean(
+    gateResendUntil && gateNowMs < gateResendUntil
+  );
+  const gateResendCooldownSeconds = gateResendUntil
+    ? Math.max(0, Math.ceil((gateResendUntil - gateNowMs) / 1000))
+    : 0;
+
+  const pendingGmailTarget = (
+    (!isLegacyDakboxAuthUser ? currentAuthEmail : '') ||
+    gateLegacyLinkSentTo ||
+    userProfile?.recoveryGmail ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
+
+  // Mode B: Auth email is already Gmail, just !emailVerified
+  const handleGateCheckContinue = async () => {
+    if (gateChecking || gateResending) return;
     setGateError(null);
-    setGateSaving(true);
+    setGateNotice(null);
+    setGateChecking(true);
 
     const userDocPath = `users/${firebaseUser.uid}`;
-    const userRef = doc(db, 'users', firebaseUser.uid);
-    let isUpdateOp = true;
-
     try {
+      await reload(firebaseUser);
+      const refreshed = auth.currentUser;
+      if (!refreshed?.emailVerified) {
+        setGateError(
+          `Your Recovery Gmail (${pendingGmailTarget || 'linked Gmail'}) is not verified yet. Open the Firebase link in your Gmail inbox (or Spam folder) and try again.`
+        );
+        return;
+      }
+
+      const userRef = doc(db, 'users', firebaseUser.uid);
       const userSnap = await getDoc(userRef);
-      isUpdateOp = userSnap.exists();
-      if (isUpdateOp) {
+      const resolvedRecovery = (
+        refreshed.email ||
+        pendingGmailTarget ||
+        ''
+      ).toLowerCase();
+
+      if (userSnap.exists()) {
+        const existingData = userSnap.data() as { dakboxEmail?: string };
         await updateDoc(userRef, {
-          recoveryGmail: verifiedGmail,
+          ...(!existingData.dakboxEmail && emailAddress
+            ? { dakboxEmail: emailAddress }
+            : {}),
+          recoveryGmail: resolvedRecovery,
           recoveryGmailVerified: true,
           recoveryGmailVerifiedAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
@@ -2231,41 +2446,294 @@ export function MailboxHome({
       } else {
         await setDoc(userRef, {
           uid: firebaseUser.uid,
-          email: emailAddress,
+          dakboxEmail: emailAddress,
           displayName: (effectiveDisplayName || emailAddress)
             .trim()
             .slice(0, DISPLAY_NAME_MAX_LENGTH),
-          recoveryGmail: verifiedGmail,
+          recoveryGmail: resolvedRecovery,
           recoveryGmailVerified: true,
           recoveryGmailVerifiedAt: serverTimestamp(),
           createdAt: serverTimestamp(),
         });
       }
-      setUserProfile((prev) =>
-        prev
-          ? {
-              ...prev,
-              recoveryGmail: verifiedGmail,
-              recoveryGmailVerified: true,
-            }
-          : {
-              uid: firebaseUser.uid,
-              email: emailAddress,
-              displayName: (effectiveDisplayName || emailAddress)
-                .trim()
-                .slice(0, DISPLAY_NAME_MAX_LENGTH),
-              recoveryGmail: verifiedGmail,
-              recoveryGmailVerified: true,
-            }
-      );
+      setAuthEmailVerifiedSynced(true);
       setToastMessage('Recovery Gmail verified! Your inbox is unlocked.');
     } catch (error) {
+      const code =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? String((error as { code?: unknown }).code)
+          : '';
+      if (
+        code === 'auth/user-token-expired' ||
+        code === 'auth/invalid-user-token' ||
+        code === 'auth/token-expired'
+      ) {
+        const msg =
+          'Email verified! Please sign in again with your DakBox email and password.';
+        setGateNotice(msg);
+        onSignedOutWithNotice?.(msg);
+        await signOut(auth).catch(() => undefined);
+        return;
+      }
+      if (isPermissionError(error)) {
+        try {
+          handleFirestoreError(error, OperationType.WRITE, userDocPath);
+        } catch (wrapped) {
+          setFatalError(wrapped as Error);
+          return;
+        }
+      }
+      setGateError(
+        'Could not check your verification status right now. Please try again.'
+      );
+    } finally {
+      setGateChecking(false);
+    }
+  };
+
+  const handleGateResendVerification = async () => {
+    if (gateChecking || gateResending || isGateResendCooling) return;
+    setGateError(null);
+    setGateNotice(null);
+    setGateResending(true);
+    try {
+      await sendEmailVerification(firebaseUser);
+      setGateResendUntil(Date.now() + 60 * 1000);
+      setGateNotice(
+        `A fresh verification link has been sent to ${pendingGmailTarget || currentAuthEmail}.`
+      );
+    } catch (err) {
+      setGateError(mapFirebaseAuthError(err, 'register'));
+    } finally {
+      setGateResending(false);
+    }
+  };
+
+  // Mode A Step 1: Old user with @dakbox.com Auth email submits Recovery Gmail + Current Password
+  const handleGateSendLegacyVerificationLink = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (gateChecking || gateResending) return;
+    setGateError(null);
+    setGateNotice(null);
+
+    const validationErr = validateRecoveryGmail(gateGmailInput);
+    if (validationErr) {
+      setGateError(validationErr);
+      return;
+    }
+    if (!gatePasswordInput) {
+      setGateError('Please enter your current DakBox password.');
+      return;
+    }
+    const cleanGmail = normalizeRecoveryGmail(gateGmailInput);
+    const dakboxEmailForDoc = (
+      userProfile?.dakboxEmail ||
+      currentAuthEmail ||
+      emailAddress
+    )
+      .trim()
+      .toLowerCase();
+
+    if (!currentAuthEmail) {
+      setGateError('Unable to determine your current DakBox Auth email.');
+      return;
+    }
+
+    setGateResending(true);
+    const dirRef = doc(db, 'user_directory', dakboxEmailForDoc);
+    let wrotePendingAuth = false;
+
+    try {
+      const credential = EmailAuthProvider.credential(
+        currentAuthEmail,
+        gatePasswordInput
+      );
+      await reauthenticateWithCredential(firebaseUser, credential);
+
+      const userRef = doc(db, 'users', firebaseUser.uid);
+      const [dirSnap, userSnap] = await Promise.all([
+        getDoc(dirRef),
+        getDoc(userRef),
+      ]);
+
+      const batch = writeBatch(db);
+      if (dakboxEmailForDoc && dakboxEmailForDoc.endsWith(DAKBOX_DOMAIN)) {
+        if (dirSnap.exists()) {
+          batch.update(dirRef, { pendingAuthEmail: cleanGmail });
+        } else {
+          batch.set(dirRef, {
+            uid: firebaseUser.uid,
+            email: dakboxEmailForDoc,
+            displayName: (effectiveDisplayName || dakboxEmailForDoc)
+              .trim()
+              .slice(0, DISPLAY_NAME_MAX_LENGTH),
+            pendingAuthEmail: cleanGmail,
+            createdAt: serverTimestamp(),
+          });
+        }
+        wrotePendingAuth = true;
+      }
+
+      if (userSnap.exists()) {
+        const existingData = userSnap.data() as { dakboxEmail?: string };
+        batch.update(userRef, {
+          ...(!existingData.dakboxEmail && dakboxEmailForDoc
+            ? { dakboxEmail: dakboxEmailForDoc }
+            : {}),
+          recoveryGmail: cleanGmail,
+          recoveryGmailVerified: false,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(userRef, {
+          uid: firebaseUser.uid,
+          dakboxEmail: dakboxEmailForDoc,
+          displayName: (effectiveDisplayName || dakboxEmailForDoc)
+            .trim()
+            .slice(0, DISPLAY_NAME_MAX_LENGTH),
+          recoveryGmail: cleanGmail,
+          recoveryGmailVerified: false,
+          createdAt: serverTimestamp(),
+        });
+      }
+
+      await batch.commit();
+      await verifyBeforeUpdateEmail(firebaseUser, cleanGmail);
+
+      setGatePasswordInput('');
+      setGateLegacyLinkSentTo(cleanGmail);
+      setGateResendUntil(Date.now() + 60 * 1000);
+      setGateNotice(
+        `Verification link sent to ${cleanGmail}. Click the link in your Gmail inbox, then click "I Have Verified — Sign In / Continue".`
+      );
+    } catch (err) {
+      if (wrotePendingAuth) {
+        await updateDoc(dirRef, { pendingAuthEmail: deleteField() }).catch(
+          () => undefined
+        );
+      }
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code)
+          : '';
+      if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
+        setGateError('Incorrect current DakBox password. Please try again.');
+      } else if (isPermissionError(err)) {
+        try {
+          handleFirestoreError(
+            err,
+            OperationType.WRITE,
+            `users/${firebaseUser.uid}`
+          );
+        } catch (wrapped) {
+          setFatalError(wrapped as Error);
+          return;
+        }
+      } else {
+        setGateError(mapFirebaseAuthError(err, 'register'));
+      }
+    } finally {
+      setGateResending(false);
+    }
+  };
+
+  // Mode A Step 2: Handle clicking "I Have Verified — Sign In / Continue"
+  const handleGateLegacyVerifyContinue = async () => {
+    if (gateChecking || gateResending || signingOut) return;
+    setGateError(null);
+    setGateNotice(null);
+    setGateChecking(true);
+
+    try {
+      await reload(firebaseUser);
+      const refreshed = auth.currentUser;
+      const refreshedEmail = (refreshed?.email || '').trim().toLowerCase();
+
+      if (
+        !refreshed?.emailVerified ||
+        !refreshedEmail ||
+        refreshedEmail.endsWith(DAKBOX_DOMAIN)
+      ) {
+        setGateError(
+          `Verification not detected yet for ${gateLegacyLinkSentTo || 'your Recovery Gmail'}. Open the link in your Gmail inbox (or Spam folder), then click "I Have Verified — Sign In / Continue".`
+        );
+        return;
+      }
+
+      const dakboxEmailForDoc = (
+        userProfile?.dakboxEmail ||
+        emailAddress ||
+        ''
+      )
+        .trim()
+        .toLowerCase();
+
+      const batch = writeBatch(db);
+      if (dakboxEmailForDoc && dakboxEmailForDoc.endsWith(DAKBOX_DOMAIN)) {
+        const dirRef = doc(db, 'user_directory', dakboxEmailForDoc);
+        const dirSnap = await getDoc(dirRef);
+        if (dirSnap.exists()) {
+          batch.update(dirRef, {
+            authEmail: refreshedEmail,
+            pendingAuthEmail: deleteField(),
+          });
+        }
+      }
+
+      const userRef = doc(db, 'users', firebaseUser.uid);
+      const userSnap = await getDoc(userRef);
+      if (userSnap.exists()) {
+        const existingData = userSnap.data() as { dakboxEmail?: string };
+        batch.update(userRef, {
+          ...(!existingData.dakboxEmail && dakboxEmailForDoc
+            ? { dakboxEmail: dakboxEmailForDoc }
+            : {}),
+          recoveryGmail: refreshedEmail,
+          recoveryGmailVerified: true,
+          recoveryGmailVerifiedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(userRef, {
+          uid: firebaseUser.uid,
+          dakboxEmail: dakboxEmailForDoc,
+          displayName: (effectiveDisplayName || dakboxEmailForDoc)
+            .trim()
+            .slice(0, DISPLAY_NAME_MAX_LENGTH),
+          recoveryGmail: refreshedEmail,
+          recoveryGmailVerified: true,
+          recoveryGmailVerifiedAt: serverTimestamp(),
+          createdAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+
+      setAuthEmailVerifiedSynced(true);
+      setToastMessage('Recovery Gmail verified! Your inbox is unlocked.');
+    } catch (error) {
+      const code =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? String((error as { code?: unknown }).code)
+          : '';
+      if (
+        code === 'auth/user-token-expired' ||
+        code === 'auth/invalid-user-token' ||
+        code === 'auth/token-expired' ||
+        code === 'auth/user-disabled'
+      ) {
+        const verifiedNotice =
+          'Email verified! Please sign in again with your DakBox email and password.';
+        setGateNotice(verifiedNotice);
+        onSignedOutWithNotice?.(verifiedNotice);
+        await signOut(auth).catch(() => undefined);
+        return;
+      }
       if (isPermissionError(error)) {
         try {
           handleFirestoreError(
             error,
-            isUpdateOp ? OperationType.UPDATE : OperationType.CREATE,
-            userDocPath
+            OperationType.WRITE,
+            `users/${firebaseUser.uid}`
           );
         } catch (wrapped) {
           setFatalError(wrapped as Error);
@@ -2273,11 +2741,10 @@ export function MailboxHome({
         }
       }
       setGateError(
-        'Could not save your verified Recovery Gmail right now. Please try again.'
+        'Could not check your verification status right now. Please try again.'
       );
-      throw error;
     } finally {
-      setGateSaving(false);
+      setGateChecking(false);
     }
   };
 
@@ -2294,13 +2761,13 @@ export function MailboxHome({
 
   if (userProfileLoading) {
     return (
-      <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-6 text-slate-900">
-        <div className="w-full max-w-sm rounded-3xl border border-slate-200/80 bg-white p-8 shadow-sm text-center space-y-4">
-          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-blue-50 text-blue-600">
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex flex-col items-center justify-center p-6 text-slate-900 dark:text-slate-100">
+        <div className="w-full max-w-sm rounded-3xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 shadow-sm text-center space-y-4">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-blue-50 dark:bg-blue-500/15 text-blue-600 dark:text-blue-400">
             <DakBoxLogo size="md" />
           </div>
-          <div className="flex items-center justify-center gap-2.5 text-sm font-medium text-slate-700">
-            <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
+          <div className="flex items-center justify-center gap-2.5 text-sm font-medium text-slate-700 dark:text-slate-300">
+            <Loader2 className="h-4 w-4 animate-spin text-blue-600 dark:text-blue-400" />
             <span>Checking account security...</span>
           </div>
         </div>
@@ -2314,65 +2781,284 @@ export function MailboxHome({
         role="dialog"
         aria-modal="true"
         aria-labelledby="mandatory-verification-title"
-        className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 backdrop-blur-sm p-4 sm:p-6 overflow-y-auto"
+        className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 dark:bg-slate-950/85 backdrop-blur-sm p-4 sm:p-6 overflow-y-auto"
       >
-        <div className="w-full max-w-lg rounded-3xl border border-slate-200 bg-white p-6 sm:p-8 shadow-2xl space-y-6 my-auto">
-          <div className="flex items-start gap-3.5 border-b border-slate-100 pb-5">
-            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-amber-200 bg-amber-50 text-amber-700">
-              <ShieldCheck className="h-5 w-5" />
+        <div className="w-full max-w-lg rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 sm:p-8 shadow-2xl space-y-6 my-auto">
+          <div className="flex items-start gap-3.5 border-b border-slate-100 dark:border-slate-800 pb-5">
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-blue-200 dark:border-blue-500/30 bg-blue-50 dark:bg-blue-500/10 text-blue-700 dark:text-blue-300">
+              <MailCheck className="h-5 w-5" />
             </div>
             <div className="min-w-0">
               <h1
                 id="mandatory-verification-title"
-                className="font-display text-xl sm:text-2xl font-bold tracking-tight text-slate-900"
+                className="font-display text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100"
               >
-                Action Required: Secure Your Account
+                Action Required: Verify Your Recovery Gmail
               </h1>
-              <p className="mt-1.5 text-sm leading-relaxed text-slate-600">
-                Verify a Recovery Gmail address for{' '}
-                <span className="font-mono font-semibold text-slate-800">
-                  {emailAddress}
-                </span>{' '}
-                to unlock your DakBox Inbox.
+              <p className="mt-1.5 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
+                {isLegacyDakboxAuthUser ? (
+                  gateLegacyLinkSentTo ? (
+                    <>
+                      Check your Gmail inbox and click the verification link sent to{' '}
+                      <span className="font-mono font-semibold text-slate-800 dark:text-slate-200 break-all">
+                        {gateLegacyLinkSentTo}
+                      </span>
+                      .
+                    </>
+                  ) : (
+                    <>
+                      Link and verify a Recovery Gmail for{' '}
+                      <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                        {emailAddress}
+                      </span>{' '}
+                      to protect your account and unlock your DakBox Inbox.
+                    </>
+                  )
+                ) : (
+                  <>
+                    Please click the verification link Firebase sent to{' '}
+                    <span className="font-mono font-semibold text-slate-800 dark:text-slate-200 break-all">
+                      {currentAuthEmail || pendingGmailTarget}
+                    </span>{' '}
+                    to unlock{' '}
+                    <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                      {emailAddress}
+                    </span>
+                    .
+                  </>
+                )}
               </p>
             </div>
           </div>
 
-          {gateError && (
+          {gateNotice && !gateError && (
             <div
-              role="alert"
-              className="flex items-start gap-2.5 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800"
+              role="status"
+              className="flex items-start gap-2.5 rounded-xl border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50 dark:bg-emerald-500/10 px-4 py-3 text-xs text-emerald-800 dark:text-emerald-200"
             >
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
-              <span>{gateError}</span>
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+              <span className="leading-relaxed">{gateNotice}</span>
             </div>
           )}
 
-          <RecoveryGmailOtpVerifier
-            idPrefix="mandatory-gate"
-            emailValue={gateGmailInput}
-            onEmailChange={(val) => {
-              setGateGmailInput(val);
-              if (gateError) setGateError(null);
-            }}
-            verifiedEmail={null}
-            onVerified={handleCompleteMandatoryVerification}
-            disabled={gateSaving || signingOut}
-            label="Recovery Gmail Address"
-            helperText="Enter your external Gmail address, send a 6-digit verification code, and enter the code to unlock your Inbox."
-            submitButtonLabel="Verify"
-            verifyingLabel="Unlocking..."
-          />
+          {gateError && (
+            <div
+              role="alert"
+              className="flex items-start gap-2.5 rounded-xl border border-red-200 dark:border-red-500/30 bg-red-50 dark:bg-red-500/10 px-4 py-3 text-xs text-red-800 dark:text-red-300"
+            >
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
+              <span className="leading-relaxed">{gateError}</span>
+            </div>
+          )}
 
-          <div className="flex items-center justify-between gap-4 border-t border-slate-100 pt-4">
-            <p className="text-xs text-slate-500">
+          {isLegacyDakboxAuthUser ? (
+            gateLegacyLinkSentTo ? (
+              <div className="space-y-3">
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 p-4 text-xs leading-relaxed text-slate-600 dark:text-slate-300 space-y-1">
+                  <p className="font-semibold text-slate-800 dark:text-slate-100">
+                    Check your Gmail &amp; Click the Verification Link:
+                  </p>
+                  <p>1. Open Gmail ({gateLegacyLinkSentTo}) and check Spam/Promotions if needed.</p>
+                  <p>2. Click the verification link sent by Firebase.</p>
+                  <p>3. Click &quot;I Have Verified — Sign In / Continue&quot; below.</p>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={gateChecking || gateResending || signingOut}
+                  onClick={() => void handleGateLegacyVerifyContinue()}
+                  className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-6 py-3 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {gateChecking ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      <span>Verifying...</span>
+                    </>
+                  ) : (
+                    <>
+                      <span>I Have Verified — Sign In / Continue</span>
+                      <ArrowRight className="h-4 w-4" />
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={gateChecking || gateResending || signingOut}
+                  onClick={() => {
+                    setGateLegacyLinkSentTo(null);
+                    setGateError(null);
+                    setGateNotice(null);
+                  }}
+                  className="w-full min-h-[40px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-50 dark:hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-55"
+                >
+                  <span>Change Recovery Gmail or Resend</span>
+                </button>
+              </div>
+            ) : (
+              <form
+                onSubmit={handleGateSendLegacyVerificationLink}
+                className="space-y-4"
+                noValidate
+              >
+                <div>
+                  <label
+                    htmlFor="mandatory-gate-recovery-gmail"
+                    className="block text-sm font-medium text-slate-700 dark:text-slate-200"
+                  >
+                    Recovery Gmail Address{' '}
+                    <span className="text-red-600 dark:text-red-400">*</span>
+                  </label>
+                  <div className="relative mt-1.5">
+                    <Mail className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
+                    <input
+                      id="mandatory-gate-recovery-gmail"
+                      type="email"
+                      required
+                      maxLength={RECOVERY_GMAIL_MAX_LENGTH}
+                      disabled={gateChecking || gateResending || signingOut}
+                      value={gateGmailInput}
+                      onChange={(e) => {
+                        setGateGmailInput(e.target.value);
+                        if (gateError) setGateError(null);
+                      }}
+                      placeholder="example@gmail.com"
+                      className="block w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-10 pr-4 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="mandatory-gate-password"
+                    className="block text-sm font-medium text-slate-700 dark:text-slate-200"
+                  >
+                    Current DakBox Password{' '}
+                    <span className="text-red-600 dark:text-red-400">*</span>
+                  </label>
+                  <div className="relative mt-1.5">
+                    <Lock className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
+                    <input
+                      id="mandatory-gate-password"
+                      type="password"
+                      autoComplete="current-password"
+                      required
+                      disabled={gateChecking || gateResending || signingOut}
+                      value={gatePasswordInput}
+                      onChange={(e) => {
+                        setGatePasswordInput(e.target.value);
+                        if (gateError) setGateError(null);
+                      }}
+                      placeholder="Enter your current DakBox password"
+                      className="block w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-10 pr-4 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                    />
+                  </div>
+                  <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                    Firebase will verify your password and send a real verification link directly to your Recovery Gmail.
+                  </p>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={
+                    gateChecking ||
+                    gateResending ||
+                    signingOut ||
+                    isGateResendCooling ||
+                    !gateGmailInput.trim() ||
+                    !gatePasswordInput
+                  }
+                  className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {gateResending ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      <span>Sending verification link...</span>
+                    </>
+                  ) : isGateResendCooling ? (
+                    <span className="inline-flex items-center gap-1.5 font-mono tabular-nums">
+                      <Clock className="h-4 w-4" />
+                      <span>Resend Link ({gateResendCooldownSeconds}s)</span>
+                    </span>
+                  ) : (
+                    <>
+                      <Send className="h-4 w-4" />
+                      <span>Send Verification Link</span>
+                    </>
+                  )}
+                </button>
+              </form>
+            )
+          ) : (
+            <div className="space-y-3">
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 p-4 text-xs leading-relaxed text-slate-600 dark:text-slate-300 space-y-1">
+                <p className="font-semibold text-slate-800 dark:text-slate-100">
+                  How to continue:
+                </p>
+                <p>1. Open your Gmail inbox (check Spam or Promotions if needed).</p>
+                <p>2. Click the verification link sent by Firebase.</p>
+                <p>3. Click &quot;I&apos;ve Clicked the Link — Continue&quot; below.</p>
+              </div>
+
+              <button
+                type="button"
+                disabled={gateChecking || gateResending || signingOut}
+                onClick={() => void handleGateCheckContinue()}
+                className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-6 py-3 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {gateChecking ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>Checking verification...</span>
+                  </>
+                ) : (
+                  <>
+                    <span>I&apos;ve Clicked the Link — Continue</span>
+                    <ArrowRight className="h-4 w-4" />
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                disabled={
+                  gateChecking ||
+                  gateResending ||
+                  signingOut ||
+                  isGateResendCooling
+                }
+                onClick={() => void handleGateResendVerification()}
+                className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 text-sm font-semibold text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-50 dark:hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-55"
+              >
+                {gateResending ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>Resending link...</span>
+                  </>
+                ) : isGateResendCooling ? (
+                  <span className="inline-flex items-center gap-1.5 font-mono tabular-nums">
+                    <Clock className="h-4 w-4" />
+                    <span>Resend Verification Link ({gateResendCooldownSeconds}s)</span>
+                  </span>
+                ) : (
+                  <>
+                    <RefreshCw className="h-4 w-4" />
+                    <span>Resend Verification Link</span>
+                  </>
+                )}
+              </button>
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-4 border-t border-slate-100 dark:border-slate-800 pt-4">
+            <p className="text-xs text-slate-500 dark:text-slate-400">
               Verification is mandatory before accessing your mailbox.
             </p>
             <button
               type="button"
-              disabled={gateSaving || signingOut}
+              disabled={gateChecking || gateResending || signingOut}
               onClick={() => void handleSignOut()}
-              className="min-h-[40px] inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 shadow-2xs transition-colors hover:bg-slate-50 hover:text-slate-900 disabled:opacity-60 whitespace-nowrap shrink-0"
+              className="min-h-[40px] inline-flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 shadow-2xs transition-colors hover:bg-slate-50 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white disabled:opacity-60 whitespace-nowrap shrink-0"
             >
               {signingOut ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
@@ -2388,10 +3074,10 @@ export function MailboxHome({
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col transition-colors duration-150">
       {/* Top Header */}
-      <header className="sticky top-0 z-30 w-full border-b border-slate-200/80 bg-white/90 backdrop-blur-md">
-        <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-4 px-4 sm:px-6 py-3">
+      <header className="sticky top-0 z-30 w-full border-b border-slate-200/80 dark:border-slate-800 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md">
+        <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-3 sm:gap-4 px-4 sm:px-6 py-3">
           {/* Left: Mobile Menu Button + DakBox Logo */}
           <div className="flex items-center gap-3 shrink-0">
             <button
@@ -2399,7 +3085,7 @@ export function MailboxHome({
               onClick={() => setMobileSidebarOpen((prev) => !prev)}
               aria-label="Toggle navigation menu"
               aria-expanded={mobileSidebarOpen}
-              className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 md:hidden"
+              className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 transition-colors hover:bg-slate-50 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white md:hidden"
             >
               <Menu className="h-5 w-5" />
             </button>
@@ -2410,7 +3096,7 @@ export function MailboxHome({
               className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 rounded-lg"
             >
               <DakBoxLogo size="sm" />
-              <span className="font-display text-xl font-bold tracking-tight text-slate-900">
+              <span className="font-display text-xl font-bold tracking-tight text-slate-900 dark:text-white">
                 DakBox
               </span>
             </button>
@@ -2419,36 +3105,92 @@ export function MailboxHome({
           {/* Middle: Search Bar */}
           <div className="hidden md:flex flex-1 max-w-xl">
             <div className="relative w-full">
-              <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+              <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
               <input
+                ref={desktopSearchInputRef}
                 type="search"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search emails..."
                 aria-label="Search emails"
-                className="block w-full min-h-[42px] rounded-xl border border-slate-200/90 bg-slate-50/90 pl-10 pr-9 py-2 text-sm text-slate-900 placeholder:text-slate-400 transition-all focus:border-blue-500 focus:bg-white focus:outline-none focus:ring-4 focus:ring-blue-600/10"
+                className="block w-full min-h-[42px] rounded-xl border border-slate-200/90 dark:border-slate-700/90 bg-slate-50/90 dark:bg-slate-950/80 pl-10 pr-14 py-2 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-all focus:border-blue-500 focus:bg-white dark:focus:bg-slate-900 focus:outline-none focus:ring-4 focus:ring-blue-600/10"
               />
-              {searchQuery && (
+              {searchQuery ? (
                 <button
                   type="button"
                   onClick={() => setSearchQuery('')}
                   aria-label="Clear search"
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-200/60 hover:text-slate-700"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 dark:text-slate-500 transition-colors hover:bg-slate-200/60 dark:hover:bg-slate-800 hover:text-slate-700 dark:hover:text-slate-200"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
+              ) : (
+                <kbd
+                  aria-hidden="true"
+                  className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1.5 py-0.5 font-mono text-[11px] font-medium text-slate-400 dark:text-slate-500"
+                >
+                  /
+                </kbd>
               )}
             </div>
           </div>
 
-          {/* Right: User Menu (Account & Security), Aliases, Logout */}
-          <div className="flex items-center gap-2.5 shrink-0">
+          {/* Right: Split View Toggle, Theme Toggle, Aliases, User Menu, Logout */}
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setDesktopSplitView((prev) => !prev)}
+              aria-pressed={desktopSplitView}
+              aria-label={
+                desktopSplitView
+                  ? 'Switch to full-width list view'
+                  : 'Switch to 3-pane split view'
+              }
+              title={
+                desktopSplitView
+                  ? 'Full-width list view'
+                  : '3-pane split view'
+              }
+              className={`hidden lg:inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium shadow-2xs transition-all whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+                desktopSplitView
+                  ? 'border-blue-200 dark:border-blue-500/40 bg-blue-50/70 dark:bg-blue-500/10 text-blue-700 dark:text-blue-300 hover:bg-blue-100/80 dark:hover:bg-blue-500/20'
+                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700'
+              }`}
+            >
+              {desktopSplitView ? (
+                <>
+                  <Columns2 className="h-4 w-4" />
+                  <span className="hidden xl:inline">Split View</span>
+                </>
+              ) : (
+                <>
+                  <LayoutList className="h-4 w-4" />
+                  <span className="hidden xl:inline">List View</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={toggleTheme}
+              aria-label={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
+              title={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
+              className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 shadow-2xs transition-all hover:bg-slate-50 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 shrink-0"
+            >
+              {isDark ? (
+                <Sun className="h-4 w-4 text-amber-400" />
+              ) : (
+                <Moon className="h-4 w-4" />
+              )}
+            </button>
+
             <button
               type="button"
               onClick={handleOpenAliasesModal}
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-violet-200 bg-violet-50/80 px-3 py-2 text-sm font-medium text-violet-900 shadow-2xs transition-all hover:bg-violet-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap shrink-0"
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-violet-200 dark:border-violet-500/30 bg-violet-50/80 dark:bg-violet-500/15 px-3 py-2 text-sm font-medium text-violet-900 dark:text-violet-200 shadow-2xs transition-all hover:bg-violet-100 dark:hover:bg-violet-500/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap shrink-0"
             >
-              <span>Aliases (🎭)</span>
+              <span className="hidden sm:inline">Aliases (🎭)</span>
+              <span className="sm:hidden">🎭</span>
               {userAliases.length > 0 && (
                 <span className="rounded-md bg-violet-600 px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums text-white">
                   {userAliases.length}
@@ -2465,8 +3207,8 @@ export function MailboxHome({
                 aria-label="Open user account menu"
                 className={`inline-flex min-h-[40px] items-center gap-2 rounded-xl border px-2.5 py-1.5 text-left transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
                   userMenuOpen
-                    ? 'border-blue-300 bg-blue-50/60 shadow-xs'
-                    : 'border-slate-200 bg-white hover:bg-slate-50 hover:border-slate-300'
+                    ? 'border-blue-300 dark:border-blue-500/50 bg-blue-50/60 dark:bg-blue-500/15 shadow-xs'
+                    : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 hover:border-slate-300 dark:hover:border-slate-600'
                 }`}
               >
                 <div
@@ -2478,15 +3220,15 @@ export function MailboxHome({
                   {getInitials(effectiveDisplayName)}
                 </div>
                 <div className="hidden sm:flex items-center gap-2 min-w-0">
-                  <span className="max-w-[130px] truncate text-sm font-semibold text-slate-900">
+                  <span className="max-w-[130px] truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
                     {profileLoading ? 'Loading...' : effectiveDisplayName}
                   </span>
-                  <span className="hidden xl:inline max-w-[175px] truncate rounded-md border border-slate-200/90 bg-slate-100/80 px-2 py-0.5 font-mono text-xs text-slate-700">
+                  <span className="hidden xl:inline max-w-[175px] truncate rounded-md border border-slate-200/90 dark:border-slate-700 bg-slate-100/80 dark:bg-slate-900 px-2 py-0.5 font-mono text-xs text-slate-700 dark:text-slate-300">
                     {emailAddress}
                   </span>
                 </div>
                 <ChevronDown
-                  className={`h-4 w-4 text-slate-500 transition-transform ${
+                  className={`h-4 w-4 text-slate-500 dark:text-slate-400 transition-transform ${
                     userMenuOpen ? 'rotate-180' : ''
                   }`}
                 />
@@ -2496,13 +3238,13 @@ export function MailboxHome({
                 <div
                   role="menu"
                   aria-label="User account menu"
-                  className="absolute right-0 mt-2 w-64 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xl z-40 animate-dakbox-slide-up"
+                  className="absolute right-0 mt-2 w-64 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-1.5 shadow-xl z-40 animate-dakbox-slide-up"
                 >
-                  <div className="border-b border-slate-100 px-3 py-2.5">
-                    <p className="text-sm font-semibold text-slate-900 truncate">
+                  <div className="border-b border-slate-100 dark:border-slate-800 px-3 py-2.5">
+                    <p className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
                       {effectiveDisplayName}
                     </p>
-                    <p className="mt-0.5 font-mono text-xs text-slate-500 truncate">
+                    <p className="mt-0.5 font-mono text-xs text-slate-500 dark:text-slate-400 truncate">
                       {emailAddress}
                     </p>
                   </div>
@@ -2515,10 +3257,10 @@ export function MailboxHome({
                         setUserMenuOpen(false);
                         setSecurityModalOpen(true);
                       }}
-                      className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900 whitespace-nowrap"
+                      className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white whitespace-nowrap"
                     >
-                      <ShieldCheck className="h-4 w-4 text-blue-600 shrink-0" />
-                      <span>Account &amp; Security</span>
+                      <ShieldCheck className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                      <span>Security Center</span>
                     </button>
 
                     <button
@@ -2528,7 +3270,7 @@ export function MailboxHome({
                         setUserMenuOpen(false);
                         handleOpenAliasesModal();
                       }}
-                      className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900 whitespace-nowrap"
+                      className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white whitespace-nowrap"
                     >
                       <span className="flex items-center gap-2.5">
                         <span aria-hidden="true" className="text-sm leading-none">
@@ -2537,14 +3279,14 @@ export function MailboxHome({
                         <span>Burner Aliases</span>
                       </span>
                       {userAliases.length > 0 && (
-                        <span className="font-mono text-xs tabular-nums text-slate-500">
+                        <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
                           {userAliases.length}
                         </span>
                       )}
                     </button>
                   </div>
 
-                  <div className="border-t border-slate-100 pt-1">
+                  <div className="border-t border-slate-100 dark:border-slate-800 pt-1">
                     <button
                       type="button"
                       role="menuitem"
@@ -2553,7 +3295,7 @@ export function MailboxHome({
                         setUserMenuOpen(false);
                         void handleSignOut();
                       }}
-                      className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium text-red-700 transition-colors hover:bg-red-50 disabled:opacity-60 whitespace-nowrap"
+                      className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium text-red-700 dark:text-red-400 transition-colors hover:bg-red-50 dark:hover:bg-red-500/10 disabled:opacity-60 whitespace-nowrap"
                     >
                       {signingOut ? (
                         <Loader2 className="h-4 w-4 animate-spin shrink-0" />
@@ -2571,7 +3313,7 @@ export function MailboxHome({
               type="button"
               onClick={handleSignOut}
               disabled={signingOut}
-              className="hidden sm:inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 shadow-2xs transition-all hover:bg-slate-50 hover:text-slate-900 hover:border-slate-300 disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap shrink-0"
+              className="hidden sm:inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 shadow-2xs transition-all hover:bg-slate-50 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white hover:border-slate-300 dark:hover:border-slate-600 disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap shrink-0"
             >
               {signingOut ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
@@ -2584,23 +3326,24 @@ export function MailboxHome({
         </div>
 
         {/* Mobile Search Bar Row */}
-        <div className="border-t border-slate-100 px-4 py-2.5 md:hidden">
+        <div className="border-t border-slate-100 dark:border-slate-800 px-4 py-2.5 md:hidden">
           <div className="relative w-full">
-            <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
             <input
+              ref={mobileSearchInputRef}
               type="search"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search emails..."
               aria-label="Search emails"
-              className="block w-full min-h-[40px] rounded-xl border border-slate-200 bg-slate-50 pl-10 pr-9 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
+              className="block w-full min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pl-10 pr-9 py-2 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-600 focus:bg-white dark:focus:bg-slate-900 focus:outline-none"
             />
             {searchQuery && (
               <button
                 type="button"
                 onClick={() => setSearchQuery('')}
                 aria-label="Clear search"
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-200/60 hover:text-slate-700"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-200/60 dark:hover:bg-slate-800 hover:text-slate-700 dark:hover:text-slate-200"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -2610,11 +3353,15 @@ export function MailboxHome({
       </header>
 
       {/* Main Workspace */}
-      <div className="mx-auto flex w-full max-w-[1440px] flex-1 relative">
+      <div
+        className={`mx-auto flex w-full max-w-[1440px] flex-1 relative ${
+          desktopSplitView ? 'lg:h-[calc(100dvh-67px)] lg:overflow-hidden' : ''
+        }`}
+      >
         {/* Mobile Sidebar Backdrop */}
         {mobileSidebarOpen && (
           <div
-            className="fixed inset-0 z-40 bg-slate-900/40 backdrop-blur-[1px] md:hidden animate-dakbox-fade"
+            className="fixed inset-0 z-40 bg-slate-900/40 dark:bg-slate-950/70 backdrop-blur-[1px] md:hidden animate-dakbox-fade"
             onClick={() => setMobileSidebarOpen(false)}
             aria-hidden="true"
           />
@@ -2623,14 +3370,14 @@ export function MailboxHome({
         {/* Left Sidebar */}
         <aside
           aria-label="Mailbox folders"
-          className={`fixed inset-y-0 left-0 z-50 w-64 shrink-0 border-r border-slate-200 bg-white p-4 transition-transform duration-200 ease-out md:static md:z-auto md:translate-x-0 md:bg-slate-50/70 ${
+          className={`fixed inset-y-0 left-0 z-50 w-64 shrink-0 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 flex flex-col overflow-y-auto transition-transform duration-200 ease-out md:static md:z-auto md:translate-x-0 md:bg-slate-50/70 dark:md:bg-slate-950/60 ${
             mobileSidebarOpen ? 'translate-x-0 shadow-2xl' : '-translate-x-full'
           }`}
         >
           <div className="flex items-center justify-between pb-4 md:hidden">
             <div className="flex items-center gap-2.5">
               <DakBoxLogo size="sm" />
-              <span className="font-display text-lg font-bold text-slate-900">
+              <span className="font-display text-lg font-bold text-slate-900 dark:text-white">
                 DakBox
               </span>
             </div>
@@ -2638,7 +3385,7 @@ export function MailboxHome({
               type="button"
               onClick={() => setMobileSidebarOpen(false)}
               aria-label="Close navigation menu"
-              className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+              className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
             >
               <X className="h-4 w-4" />
             </button>
@@ -2654,16 +3401,21 @@ export function MailboxHome({
           >
             <Plus className="h-4 w-4" />
             <span>Compose</span>
+            {hasComposeDraft && (
+              <span className="ml-0.5 rounded-md bg-white/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-white">
+                Draft
+              </span>
+            )}
           </button>
 
-          <nav className="mt-5 space-y-1">
+          <nav className="mt-5 space-y-1 flex-1">
             <button
               type="button"
               onClick={() => handleSelectFolder('inbox')}
               className={`w-full min-h-[42px] flex items-center justify-between gap-3 rounded-xl px-3.5 py-2 text-sm transition-all whitespace-nowrap ${
                 activeFolder === 'inbox'
-                  ? 'bg-blue-50/90 text-blue-700 font-semibold shadow-2xs ring-1 ring-blue-600/10'
-                  : 'text-slate-700 hover:bg-slate-200/60 hover:text-slate-900 font-medium'
+                  ? 'bg-blue-50/90 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 font-semibold shadow-2xs ring-1 ring-blue-600/10 dark:ring-blue-500/25'
+                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800/80 hover:text-slate-900 dark:hover:text-white font-medium'
               }`}
             >
               <span className="flex items-center gap-3">
@@ -2682,8 +3434,8 @@ export function MailboxHome({
               onClick={() => handleSelectFolder('starred')}
               className={`w-full min-h-[42px] flex items-center justify-between gap-3 rounded-xl px-3.5 py-2 text-sm transition-all whitespace-nowrap ${
                 activeFolder === 'starred'
-                  ? 'bg-blue-50/90 text-blue-700 font-semibold shadow-2xs ring-1 ring-blue-600/10'
-                  : 'text-slate-700 hover:bg-slate-200/60 hover:text-slate-900 font-medium'
+                  ? 'bg-blue-50/90 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 font-semibold shadow-2xs ring-1 ring-blue-600/10 dark:ring-blue-500/25'
+                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800/80 hover:text-slate-900 dark:hover:text-white font-medium'
               }`}
             >
               <span className="flex items-center gap-3">
@@ -2697,8 +3449,8 @@ export function MailboxHome({
               onClick={() => handleSelectFolder('sent')}
               className={`w-full min-h-[42px] flex items-center justify-between gap-3 rounded-xl px-3.5 py-2 text-sm transition-all whitespace-nowrap ${
                 activeFolder === 'sent'
-                  ? 'bg-blue-50/90 text-blue-700 font-semibold shadow-2xs ring-1 ring-blue-600/10'
-                  : 'text-slate-700 hover:bg-slate-200/60 hover:text-slate-900 font-medium'
+                  ? 'bg-blue-50/90 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 font-semibold shadow-2xs ring-1 ring-blue-600/10 dark:ring-blue-500/25'
+                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800/80 hover:text-slate-900 dark:hover:text-white font-medium'
               }`}
             >
               <span className="flex items-center gap-3">
@@ -2712,15 +3464,15 @@ export function MailboxHome({
               onClick={() => handleSelectFolder('vault')}
               className={`w-full min-h-[42px] flex items-center justify-between gap-3 rounded-xl px-3.5 py-2 text-sm transition-all whitespace-nowrap ${
                 activeFolder === 'vault'
-                  ? 'bg-emerald-50/95 text-emerald-800 font-semibold shadow-2xs ring-1 ring-emerald-600/15'
-                  : 'text-slate-700 hover:bg-slate-200/60 hover:text-slate-900 font-medium'
+                  ? 'bg-emerald-50/95 dark:bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 font-semibold shadow-2xs ring-1 ring-emerald-600/15 dark:ring-emerald-500/30'
+                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800/80 hover:text-slate-900 dark:hover:text-white font-medium'
               }`}
             >
               <span className="flex items-center gap-3">
                 {vaultUnlocked ? (
-                  <LockOpen className="h-4 w-4 shrink-0 text-emerald-600" />
+                  <LockOpen className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
                 ) : (
-                  <Lock className="h-4 w-4 shrink-0 text-slate-500" />
+                  <Lock className="h-4 w-4 shrink-0 text-slate-500 dark:text-slate-400" />
                 )}
                 <span>Secret Vault 🔐</span>
               </span>
@@ -2733,8 +3485,34 @@ export function MailboxHome({
 
             <button
               type="button"
+              onClick={() => handleSelectFolder('trash')}
+              className={`w-full min-h-[42px] flex items-center justify-between gap-3 rounded-xl px-3.5 py-2 text-sm transition-all whitespace-nowrap ${
+                activeFolder === 'trash'
+                  ? 'bg-rose-50/95 dark:bg-rose-500/15 text-rose-800 dark:text-rose-300 font-semibold shadow-2xs ring-1 ring-rose-600/15 dark:ring-rose-500/30'
+                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800/80 hover:text-slate-900 dark:hover:text-white font-medium'
+              }`}
+            >
+              <span className="flex items-center gap-3">
+                <Trash2 className="h-4 w-4 shrink-0" />
+                <span>Trash 🗑️</span>
+              </span>
+              {trashEmailCount > 0 && (
+                <span
+                  className={`rounded-md px-2 py-0.5 font-mono text-xs font-semibold tabular-nums ${
+                    activeFolder === 'trash'
+                      ? 'bg-rose-600 text-white'
+                      : 'bg-slate-200/90 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  {trashEmailCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={handleOpenAliasesModal}
-              className="w-full min-h-[42px] flex items-center justify-between gap-3 rounded-xl px-3.5 py-2 text-sm font-medium text-slate-700 transition-all hover:bg-violet-50/80 hover:text-violet-900 whitespace-nowrap"
+              className="w-full min-h-[42px] flex items-center justify-between gap-3 rounded-xl px-3.5 py-2 text-sm font-medium text-slate-700 dark:text-slate-300 transition-all hover:bg-violet-50/80 dark:hover:bg-violet-500/15 hover:text-violet-900 dark:hover:text-violet-200 whitespace-nowrap"
             >
               <span className="flex items-center gap-3">
                 <span aria-hidden="true" className="text-base leading-none">
@@ -2743,7 +3521,7 @@ export function MailboxHome({
                 <span>Aliases (🎭)</span>
               </span>
               {userAliases.length > 0 && (
-                <span className="rounded-md bg-violet-100 px-2 py-0.5 font-mono text-xs font-semibold tabular-nums text-violet-800">
+                <span className="rounded-md bg-violet-100 dark:bg-violet-500/20 px-2 py-0.5 font-mono text-xs font-semibold tabular-nums text-violet-800 dark:text-violet-200">
                   {userAliases.length}
                 </span>
               )}
@@ -2751,7 +3529,7 @@ export function MailboxHome({
           </nav>
 
           {/* Compact Account Footer inside Sidebar */}
-          <div className="mt-8 border-t border-slate-200/80 pt-4">
+          <div className="mt-6 border-t border-slate-200/80 dark:border-slate-800 pt-4 space-y-3">
             <div className="flex items-start justify-between gap-2">
               <div className="flex items-center gap-2.5 min-w-0">
                 <div
@@ -2763,10 +3541,10 @@ export function MailboxHome({
                   {getInitials(effectiveDisplayName)}
                 </div>
                 <div className="min-w-0">
-                  <p className="text-sm font-semibold text-slate-900 truncate">
+                  <p className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
                     {effectiveDisplayName}
                   </p>
-                  <p className="mt-0.5 font-mono text-xs text-slate-500 truncate">
+                  <p className="mt-0.5 font-mono text-xs text-slate-500 dark:text-slate-400 truncate">
                     {emailAddress}
                   </p>
                 </div>
@@ -2775,24 +3553,24 @@ export function MailboxHome({
                 type="button"
                 onClick={handleStartEdit}
                 aria-label="Edit display name"
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-200/70 hover:text-slate-800"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 dark:text-slate-500 transition-colors hover:bg-slate-200/70 dark:hover:bg-slate-800 hover:text-slate-800 dark:hover:text-slate-200"
               >
                 <Pencil className="h-3.5 w-3.5" />
               </button>
             </div>
 
             {editingName && (
-              <form onSubmit={handleSaveName} className="mt-3 space-y-2.5">
+              <form onSubmit={handleSaveName} className="space-y-2.5">
                 <input
                   type="text"
                   aria-label="Display Name"
                   maxLength={DISPLAY_NAME_MAX_LENGTH}
                   value={draftName}
                   onChange={(e) => setDraftName(e.target.value)}
-                  className="block w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                  className="block w-full min-h-[38px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:border-blue-600 focus:outline-none"
                 />
                 {nameError && (
-                  <p className="text-xs text-red-600">{nameError}</p>
+                  <p className="text-xs text-red-600 dark:text-red-400">{nameError}</p>
                 )}
                 <div className="flex items-center gap-2">
                   <button
@@ -2810,770 +3588,1013 @@ export function MailboxHome({
                   <button
                     type="button"
                     onClick={() => setEditingName(false)}
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700"
                   >
                     <span>Cancel</span>
                   </button>
                 </div>
               </form>
             )}
+
+            <div className="hidden lg:flex items-center justify-between gap-2 border-t border-slate-200/70 dark:border-slate-800/80 pt-2.5 text-[11px] text-slate-400 dark:text-slate-500">
+              <span>Shortcuts</span>
+              <span className="font-mono">C Compose · / Search · Esc</span>
+            </div>
           </div>
         </aside>
 
         {/* Main Content Area */}
-        <main className="min-w-0 flex-1 p-3 sm:p-6 pb-24 md:pb-6">
-          <div className="h-full rounded-2xl border border-slate-200/90 bg-white shadow-sm overflow-hidden flex flex-col">
-            {selectedEmail ? (
-              /* Email Detail View (full-screen on mobile < md with sticky action bar) */
-              <div className="fixed inset-0 z-40 flex flex-col bg-white overflow-y-auto md:static md:inset-auto md:z-auto md:flex-1 md:overflow-visible animate-dakbox-fade">
-                <div className="sticky top-0 z-20 flex items-center justify-between gap-2 border-b border-slate-200/80 bg-white/95 backdrop-blur-md px-3 sm:px-5 py-2.5 sm:py-3.5 md:bg-slate-50/50">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedEmailId(null)}
-                    className="inline-flex min-h-[38px] items-center gap-1.5 sm:gap-2 rounded-xl border border-slate-200 bg-white px-3 sm:px-3.5 py-1.5 text-xs sm:text-sm font-medium text-slate-700 shadow-2xs transition-all hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap shrink-0"
-                  >
-                    <ArrowLeft className="h-4 w-4" />
-                    <span>Back</span>
-                  </button>
-
-                  <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-                    {selectedEmail.senderUid === firebaseUser.uid && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={(e) =>
-                            handleStartEditEmail(e, selectedEmail)
-                          }
-                          className="hidden md:inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-1.5 text-sm font-medium text-slate-700 shadow-2xs transition-all hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap shrink-0"
-                        >
-                          <Pencil className="h-3.5 w-3.5" />
-                          <span>Edit</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={(e) => handleRequestUnsend(e, selectedEmail)}
-                          className="hidden md:inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-1.5 text-sm font-medium text-amber-800 shadow-2xs transition-all hover:bg-amber-100 whitespace-nowrap shrink-0"
-                        >
-                          <Undo2 className="h-3.5 w-3.5" />
-                          <span>Unsend</span>
-                        </button>
-                      </>
-                    )}
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const defaultFrom =
-                          selectedEmail.folder === 'inbox' &&
-                          userAliases.includes(selectedEmail.recipientEmail)
-                            ? selectedEmail.recipientEmail
-                            : emailAddress;
-                        setReplyFromEmail(defaultFrom);
-                        handleOpenReply();
-                      }}
-                      className="hidden md:inline-flex min-h-[38px] items-center gap-2 rounded-xl border border-blue-200 bg-blue-50/80 px-3.5 py-1.5 text-sm font-medium text-blue-700 shadow-2xs transition-all hover:bg-blue-100 whitespace-nowrap shrink-0"
-                    >
-                      <Reply className="h-4 w-4" />
-                      <span>Reply</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={(e) => handleToggleStar(e, selectedEmail)}
-                      aria-label={
-                        selectedEmail.isStarred
-                          ? 'Remove star'
-                          : 'Star email'
-                      }
-                      className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-500 shadow-2xs transition-all hover:bg-slate-50 hover:scale-105 shrink-0"
-                    >
-                      <Star
-                        className={`h-4 w-4 ${
-                          selectedEmail.isStarred
-                            ? 'fill-amber-400 text-amber-500'
-                            : 'text-slate-400'
-                        }`}
-                      />
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={movingFolderId === selectedEmail.id}
-                      onClick={() =>
-                        void handleMoveEmailFolder(
-                          selectedEmail,
-                          selectedEmail.folder === 'vault' ? 'inbox' : 'vault'
-                        )
-                      }
-                      aria-label={
-                        selectedEmail.folder === 'vault'
-                          ? 'Move to Inbox'
-                          : 'Move to Vault'
-                      }
-                      className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border px-2.5 sm:px-3.5 py-1.5 text-xs sm:text-sm font-medium shadow-2xs transition-all disabled:opacity-60 whitespace-nowrap shrink-0 ${
-                        selectedEmail.folder === 'vault'
-                          ? 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 hover:text-slate-900'
-                          : 'border-emerald-200 bg-emerald-50/80 text-emerald-800 hover:bg-emerald-100'
-                      }`}
-                    >
-                      {movingFolderId === selectedEmail.id ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : selectedEmail.folder === 'vault' ? (
-                        <Inbox className="h-3.5 w-3.5" />
-                      ) : (
-                        <Lock className="h-3.5 w-3.5" />
-                      )}
-                      <span className="sm:hidden">
-                        {selectedEmail.folder === 'vault' ? 'Inbox' : 'Vault'}
-                      </span>
-                      <span className="hidden sm:inline">
-                        {selectedEmail.folder === 'vault'
-                          ? 'Move to Inbox'
-                          : 'Move to Vault 🔐'}
-                      </span>
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={deletingId === selectedEmail.id}
-                      onClick={() => handleDeleteEmail(selectedEmail.id)}
-                      className="inline-flex min-h-[38px] items-center gap-1.5 sm:gap-2 rounded-xl border border-red-200 bg-red-50/70 px-2.5 sm:px-3.5 py-1.5 text-xs sm:text-sm font-medium text-red-700 transition-colors hover:bg-red-100 disabled:opacity-60 whitespace-nowrap shrink-0"
-                    >
-                      {deletingId === selectedEmail.id ? (
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                      ) : (
-                        <Trash2 className="h-4 w-4" />
-                      )}
-                      <span>
-                        {deletingId === selectedEmail.id
-                          ? 'Deleting...'
-                          : 'Delete'}
-                      </span>
-                    </button>
-                  </div>
-                </div>
-
-                {/* Secondary Mobile Quick Actions (Reply / Edit / Unsend) */}
-                <div className="flex md:hidden items-center gap-2 border-b border-slate-100 bg-slate-50/70 px-3 py-2 overflow-x-auto">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const defaultFrom =
-                        selectedEmail.folder === 'inbox' &&
-                        userAliases.includes(selectedEmail.recipientEmail)
-                          ? selectedEmail.recipientEmail
-                          : emailAddress;
-                      setReplyFromEmail(defaultFrom);
-                      handleOpenReply();
-                    }}
-                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50/90 px-3 py-1 text-xs font-medium text-blue-700 whitespace-nowrap shrink-0"
-                  >
-                    <Reply className="h-3.5 w-3.5" />
-                    <span>Reply</span>
-                  </button>
-
-                  {selectedEmail.senderUid === firebaseUser.uid && (
-                    <>
+        <main
+          className={`min-w-0 flex-1 p-3 sm:p-6 pb-24 md:pb-6 ${
+            desktopSplitView ? 'lg:p-4 lg:h-full lg:overflow-hidden' : ''
+          }`}
+        >
+          <div
+            className={`h-full rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm overflow-hidden flex flex-col ${
+              desktopSplitView ? 'lg:flex-row' : ''
+            }`}
+          >
+            {(selectedEmail || desktopSplitView) && (
+              <section
+                aria-label="Reading pane"
+                className={`${
+                  selectedEmail
+                    ? 'fixed inset-0 z-40 flex flex-col bg-white dark:bg-slate-900 overflow-y-auto md:static md:inset-auto md:z-auto md:flex-1 md:overflow-visible animate-dakbox-fade'
+                    : 'hidden lg:flex flex-1 flex-col bg-slate-50/40 dark:bg-slate-950/30'
+                } ${
+                  desktopSplitView
+                    ? 'lg:order-2 lg:min-w-0 lg:h-full lg:overflow-y-auto'
+                    : ''
+                }`}
+              >
+                {selectedEmail ? (
+                  <>
+                    <div className="sticky top-0 z-20 flex items-center justify-between gap-2 border-b border-slate-200/80 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md px-3 sm:px-5 py-2.5 sm:py-3.5 md:bg-slate-50/50 dark:md:bg-slate-900/95">
                       <button
                         type="button"
-                        onClick={(e) => handleStartEditEmail(e, selectedEmail)}
-                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-700 whitespace-nowrap shrink-0"
-                      >
-                        <Pencil className="h-3.5 w-3.5" />
-                        <span>Edit</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={(e) => handleRequestUnsend(e, selectedEmail)}
-                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50/90 px-3 py-1 text-xs font-medium text-amber-800 whitespace-nowrap shrink-0"
-                      >
-                        <Undo2 className="h-3.5 w-3.5" />
-                        <span>Unsend</span>
-                      </button>
-                    </>
-                  )}
-                </div>
-
-                <article className="flex-1 p-4 sm:p-8 space-y-5 sm:space-y-6">
-                  {selectedEmail.expiresAt ? (
-                    <div
-                      role="status"
-                      aria-live="off"
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300/90 bg-amber-50 px-4 py-2.5 text-sm font-medium text-amber-900 shadow-2xs"
-                    >
-                      <span className="flex items-center gap-2">
-                        <span aria-hidden="true">⏳</span>
-                        <span>
-                          This message will self-destruct in{' '}
-                          <span className="font-mono font-bold tabular-nums text-amber-950">
-                            {formatCountdown(selectedEmail.expiresAt, nowMs)}
-                          </span>
-                        </span>
-                      </span>
-                    </div>
-                  ) : selectedEmail.destructDurationSeconds ? (
-                    <div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-200/80 bg-amber-50/70 px-4 py-2.5 text-xs font-medium text-amber-800">
-                      <span aria-hidden="true">⏳</span>
-                      <span>
-                        Self-destruct timer ({getDestructDurationLabel(selectedEmail.destructDurationSeconds)}) armed — countdown begins when the recipient opens this message.
-                      </span>
-                    </div>
-                  ) : null}
-
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <h1 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-slate-900 [text-wrap:balance]">
-                      {selectedEmail.subject || '(No subject)'}
-                    </h1>
-                    {selectedEmail.isEdited && (
-                      <span
-                        title={
-                          selectedEmail.editedAt
-                            ? `Edited ${formatFullTimestamp(selectedEmail.editedAt)}`
-                            : 'Edited by sender'
+                        onClick={() => setSelectedEmailId(null)}
+                        aria-label={
+                          desktopSplitView ? 'Close message' : 'Back to list'
                         }
-                        className="inline-flex items-center rounded-md border border-amber-200/80 bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-700"
+                        className={`inline-flex min-h-[38px] items-center gap-1.5 sm:gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 sm:px-3.5 py-1.5 text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-200 shadow-2xs transition-all hover:bg-slate-50 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white whitespace-nowrap shrink-0 ${
+                          desktopSplitView ? 'lg:px-2.5' : ''
+                        }`}
                       >
-                        (Edited)
-                      </span>
-                    )}
-                  </div>
+                        {desktopSplitView ? (
+                          <>
+                            <ArrowLeft className="h-4 w-4 lg:hidden" />
+                            <span className="lg:hidden">Back</span>
+                            <X className="hidden lg:block h-4 w-4" />
+                            <span className="hidden lg:inline">Close</span>
+                          </>
+                        ) : (
+                          <>
+                            <ArrowLeft className="h-4 w-4" />
+                            <span>Back</span>
+                          </>
+                        )}
+                      </button>
 
-                  <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-5">
-                    <div className="flex items-start gap-3.5 min-w-0">
-                      <div
-                        className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full font-display text-sm font-bold shadow-xs ${getAvatarStyle(
-                          selectedEmail.senderEmail || selectedEmail.senderName || 'D'
-                        )}`}
-                      >
-                        {getInitials(
-                          selectedEmail.senderName || selectedEmail.senderEmail || 'D'
+                      <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                        {selectedEmail.folder === 'trash' ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={restoringId === selectedEmail.id}
+                              onClick={() =>
+                                void handleRestoreFromTrash(null, selectedEmail)
+                              }
+                              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/80 dark:bg-emerald-500/15 px-3 sm:px-3.5 py-1.5 text-xs sm:text-sm font-medium text-emerald-800 dark:text-emerald-300 shadow-2xs transition-colors hover:bg-emerald-100 dark:hover:bg-emerald-500/25 disabled:opacity-60 whitespace-nowrap shrink-0"
+                            >
+                              {restoringId === selectedEmail.id ? (
+                                <Loader2 className="h-4 w-4 animate-spin" />
+                              ) : (
+                                <RotateCcw className="h-4 w-4" />
+                              )}
+                              <span>
+                                {restoringId === selectedEmail.id
+                                  ? 'Restoring...'
+                                  : 'Restore'}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={deletingId === selectedEmail.id}
+                              onClick={() =>
+                                void handleDeleteForever(null, selectedEmail.id)
+                              }
+                              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-red-200 dark:border-red-500/30 bg-red-50/80 dark:bg-red-500/15 px-3 sm:px-3.5 py-1.5 text-xs sm:text-sm font-medium text-red-700 dark:text-red-300 transition-colors hover:bg-red-100 dark:hover:bg-red-500/25 disabled:opacity-60 whitespace-nowrap shrink-0"
+                            >
+                              {deletingId === selectedEmail.id ? (
+                                <Loader2 className="h-4 w-4 animate-spin" />
+                              ) : (
+                                <Trash2 className="h-4 w-4" />
+                              )}
+                              <span>
+                                {deletingId === selectedEmail.id
+                                  ? 'Deleting...'
+                                  : 'Delete Forever'}
+                              </span>
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            {selectedEmail.senderUid === firebaseUser.uid && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={(e) =>
+                                    handleStartEditEmail(e, selectedEmail)
+                                  }
+                                  className="hidden md:inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-1.5 text-sm font-medium text-slate-700 dark:text-slate-200 shadow-2xs transition-all hover:bg-slate-50 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white whitespace-nowrap shrink-0"
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                  <span>Edit</span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={(e) =>
+                                    handleRequestUnsend(e, selectedEmail)
+                                  }
+                                  className="hidden md:inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-50/80 dark:bg-amber-500/15 px-3.5 py-1.5 text-sm font-medium text-amber-800 dark:text-amber-300 shadow-2xs transition-all hover:bg-amber-100 dark:hover:bg-amber-500/25 whitespace-nowrap shrink-0"
+                                >
+                                  <Undo2 className="h-3.5 w-3.5" />
+                                  <span>Unsend</span>
+                                </button>
+                              </>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const defaultFrom =
+                                  selectedEmail.folder === 'inbox' &&
+                                  userAliases.includes(
+                                    selectedEmail.recipientEmail
+                                  )
+                                    ? selectedEmail.recipientEmail
+                                    : emailAddress;
+                                setReplyFromEmail(defaultFrom);
+                                handleOpenReply();
+                              }}
+                              className="hidden md:inline-flex min-h-[38px] items-center gap-2 rounded-xl border border-blue-200 dark:border-blue-500/30 bg-blue-50/80 dark:bg-blue-500/15 px-3.5 py-1.5 text-sm font-medium text-blue-700 dark:text-blue-300 shadow-2xs transition-all hover:bg-blue-100 dark:hover:bg-blue-500/25 whitespace-nowrap shrink-0"
+                            >
+                              <Reply className="h-4 w-4" />
+                              <span>Reply</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={(e) => handleToggleStar(e, selectedEmail)}
+                              aria-label={
+                                selectedEmail.isStarred
+                                  ? 'Remove star'
+                                  : 'Star email'
+                              }
+                              className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-500 dark:text-slate-400 shadow-2xs transition-all hover:bg-slate-50 dark:hover:bg-slate-700 hover:scale-105 shrink-0"
+                            >
+                              <Star
+                                className={`h-4 w-4 ${
+                                  selectedEmail.isStarred
+                                    ? 'fill-amber-400 text-amber-500'
+                                    : 'text-slate-400 dark:text-slate-500'
+                                }`}
+                              />
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={movingFolderId === selectedEmail.id}
+                              onClick={() =>
+                                void handleMoveEmailFolder(
+                                  selectedEmail,
+                                  selectedEmail.folder === 'vault'
+                                    ? 'inbox'
+                                    : 'vault'
+                                )
+                              }
+                              aria-label={
+                                selectedEmail.folder === 'vault'
+                                  ? 'Move to Inbox'
+                                  : 'Move to Vault'
+                              }
+                              className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border px-2.5 sm:px-3.5 py-1.5 text-xs sm:text-sm font-medium shadow-2xs transition-all disabled:opacity-60 whitespace-nowrap shrink-0 ${
+                                selectedEmail.folder === 'vault'
+                                  ? 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white'
+                                  : 'border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/80 dark:bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-500/25'
+                              }`}
+                            >
+                              {movingFolderId === selectedEmail.id ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : selectedEmail.folder === 'vault' ? (
+                                <Inbox className="h-3.5 w-3.5" />
+                              ) : (
+                                <Lock className="h-3.5 w-3.5" />
+                              )}
+                              <span className="sm:hidden">
+                                {selectedEmail.folder === 'vault'
+                                  ? 'Inbox'
+                                  : 'Vault'}
+                              </span>
+                              <span className="hidden sm:inline">
+                                {selectedEmail.folder === 'vault'
+                                  ? 'Move to Inbox'
+                                  : 'Move to Vault 🔐'}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={deletingId === selectedEmail.id}
+                              onClick={() =>
+                                void handleMoveToTrash(null, selectedEmail)
+                              }
+                              className="inline-flex min-h-[38px] items-center gap-1.5 sm:gap-2 rounded-xl border border-red-200 dark:border-red-500/30 bg-red-50/70 dark:bg-red-500/15 px-2.5 sm:px-3.5 py-1.5 text-xs sm:text-sm font-medium text-red-700 dark:text-red-300 transition-colors hover:bg-red-100 dark:hover:bg-red-500/25 disabled:opacity-60 whitespace-nowrap shrink-0"
+                            >
+                              {deletingId === selectedEmail.id ? (
+                                <Loader2 className="h-4 w-4 animate-spin" />
+                              ) : (
+                                <Trash2 className="h-4 w-4" />
+                              )}
+                              <span>
+                                {deletingId === selectedEmail.id
+                                  ? 'Moving...'
+                                  : 'Delete'}
+                              </span>
+                            </button>
+                          </>
                         )}
                       </div>
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm">
-                          <span className="font-semibold text-slate-900">
-                            {selectedEmail.senderName || selectedEmail.senderEmail}
-                          </span>
-                          <span className="font-mono text-xs text-slate-500">
-                            &lt;{selectedEmail.senderEmail}&gt;
-                          </span>
-                        </div>
-                        <p className="text-xs text-slate-500">
-                          To:{' '}
-                          <span className="font-mono text-slate-700">
-                            {selectedEmail.recipientName
-                              ? `${selectedEmail.recipientName} <${selectedEmail.recipientEmail}>`
-                              : selectedEmail.recipientEmail}
-                          </span>
-                        </p>
-                      </div>
                     </div>
 
-                    <div className="flex flex-col items-end gap-1.5 shrink-0">
-                      <time className="font-mono text-xs tabular-nums text-slate-500 whitespace-nowrap">
-                        {formatFullTimestamp(selectedEmail.createdAt)}
-                      </time>
+                    {/* Secondary Mobile Quick Actions (Reply / Edit / Unsend) */}
+                    {selectedEmail.folder !== 'trash' && (
+                      <div className="flex md:hidden items-center gap-2 border-b border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 px-3 py-2 overflow-x-auto">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const defaultFrom =
+                              selectedEmail.folder === 'inbox' &&
+                              userAliases.includes(selectedEmail.recipientEmail)
+                                ? selectedEmail.recipientEmail
+                                : emailAddress;
+                            setReplyFromEmail(defaultFrom);
+                            handleOpenReply();
+                          }}
+                          className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-blue-200 dark:border-blue-500/30 bg-blue-50/90 dark:bg-blue-500/15 px-3 py-1 text-xs font-medium text-blue-700 dark:text-blue-300 whitespace-nowrap shrink-0"
+                        >
+                          <Reply className="h-3.5 w-3.5" />
+                          <span>Reply</span>
+                        </button>
 
-                      {selectedEmail.folder === 'sent' && (
-                        selectedEmail.isRead ? (
+                        {selectedEmail.senderUid === firebaseUser.uid && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={(e) =>
+                                handleStartEditEmail(e, selectedEmail)
+                              }
+                              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                              <span>Edit</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={(e) =>
+                                handleRequestUnsend(e, selectedEmail)
+                              }
+                              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-amber-200 dark:border-amber-500/30 bg-amber-50/90 dark:bg-amber-500/15 px-3 py-1 text-xs font-medium text-amber-800 dark:text-amber-300 whitespace-nowrap shrink-0"
+                            >
+                              <Undo2 className="h-3.5 w-3.5" />
+                              <span>Unsend</span>
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )}
+
+                    <article className="flex-1 p-4 sm:p-8 space-y-5 sm:space-y-6">
+                      {selectedEmail.folder === 'trash' && (
+                        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-200/90 dark:border-rose-500/30 bg-rose-50/80 dark:bg-rose-500/10 px-4 py-2.5 text-xs font-medium text-rose-900 dark:text-rose-200">
+                          <span className="flex items-center gap-2">
+                            <Trash2 className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
+                            <span>
+                              This message is in Trash
+                              {selectedEmail.previousFolder
+                                ? ` (from ${
+                                    selectedEmail.previousFolder === 'vault'
+                                      ? 'Secret Vault 🔐'
+                                      : selectedEmail.previousFolder === 'sent'
+                                        ? 'Sent'
+                                        : 'Inbox'
+                                  })`
+                                : ''}
+                              . Restore it or delete it permanently.
+                            </span>
+                          </span>
+                        </div>
+                      )}
+
+                      {selectedEmail.expiresAt ? (
+                        <div
+                          role="status"
+                          aria-live="off"
+                          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300/90 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/15 px-4 py-2.5 text-sm font-medium text-amber-900 dark:text-amber-200 shadow-2xs"
+                        >
+                          <span className="flex items-center gap-2">
+                            <span aria-hidden="true">⏳</span>
+                            <span>
+                              This message will self-destruct in{' '}
+                              <span className="font-mono font-bold tabular-nums text-amber-950 dark:text-amber-100">
+                                {formatCountdown(selectedEmail.expiresAt, nowMs)}
+                              </span>
+                            </span>
+                          </span>
+                        </div>
+                      ) : selectedEmail.destructDurationSeconds ? (
+                        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-200/80 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-500/10 px-4 py-2.5 text-xs font-medium text-amber-800 dark:text-amber-300">
+                          <span aria-hidden="true">⏳</span>
+                          <span>
+                            Self-destruct timer (
+                            {getDestructDurationLabel(
+                              selectedEmail.destructDurationSeconds
+                            )}
+                            ) armed — countdown begins when the recipient opens
+                            this message.
+                          </span>
+                        </div>
+                      ) : null}
+
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <h1 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100 [text-wrap:balance]">
+                          {selectedEmail.subject || '(No subject)'}
+                        </h1>
+                        {selectedEmail.isEdited && (
                           <span
                             title={
-                              selectedEmail.readAt
-                                ? `Seen on ${formatFullTimestamp(selectedEmail.readAt)}`
-                                : 'Seen by recipient'
+                              selectedEmail.editedAt
+                                ? `Edited ${formatFullTimestamp(selectedEmail.editedAt)}`
+                                : 'Edited by sender'
                             }
-                            className="inline-flex items-center gap-1.5 rounded-full border border-blue-200 bg-blue-50 px-2.5 py-0.5 text-xs font-semibold text-blue-700 whitespace-nowrap"
+                            className="inline-flex items-center rounded-md border border-amber-200/80 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-300"
                           >
-                            <span>Seen ✓✓</span>
-                            {selectedEmail.readAt && (
-                              <span className="font-mono text-[11px] font-medium text-blue-600/90">
-                                · {formatFullTimestamp(selectedEmail.readAt)}
-                              </span>
-                            )}
+                            (Edited)
                           </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600 whitespace-nowrap">
-                            <span>Delivered ✓</span>
-                          </span>
-                        )
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="max-w-3xl text-[15px] leading-7 text-slate-800 whitespace-pre-wrap break-words">
-                    {selectedEmail.body}
-                  </div>
-
-                  {/* Emoji Reactions Bar & Active Reaction Pills */}
-                  <div className="max-w-3xl space-y-3 pt-1">
-                    {(() => {
-                      const entries = Object.entries(
-                        selectedEmail.reactions ?? {}
-                      ).filter(([, uids]) => uids.length > 0);
-                      if (entries.length === 0) return null;
-                      return (
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {entries.map(([emoji, uids]) => {
-                            const reactedByMe = uids.includes(firebaseUser.uid);
-                            return (
-                              <button
-                                key={emoji}
-                                type="button"
-                                onClick={(e) =>
-                                  handleToggleReaction(e, selectedEmail, emoji)
-                                }
-                                title={
-                                  reactedByMe
-                                    ? 'Click to remove your reaction'
-                                    : 'Click to react'
-                                }
-                                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold transition-all hover:scale-105 ${
-                                  reactedByMe
-                                    ? 'border-blue-300 bg-blue-50 text-blue-700 shadow-2xs'
-                                    : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
-                                }`}
-                              >
-                                <span className="text-sm leading-none">
-                                  {emoji}
-                                </span>
-                                <span className="font-mono tabular-nums">
-                                  {uids.length}
-                                </span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      );
-                    })()}
-
-                    <div className="relative inline-flex flex-wrap items-center gap-1 rounded-full border border-slate-200/90 bg-slate-50/80 px-2 py-1 shadow-2xs">
-                      {QUICK_REACTIONS.map((emoji) => {
-                        const uids = selectedEmail.reactions?.[emoji] ?? [];
-                        const reactedByMe = uids.includes(firebaseUser.uid);
-                        return (
-                          <button
-                            key={emoji}
-                            type="button"
-                            onClick={(e) =>
-                              handleToggleReaction(e, selectedEmail, emoji)
-                            }
-                            aria-label={`React with ${emoji}`}
-                            aria-pressed={reactedByMe}
-                            className={`flex h-8 w-8 items-center justify-center rounded-full text-base transition-all hover:scale-115 ${
-                              reactedByMe
-                                ? 'bg-blue-100 ring-1 ring-blue-300'
-                                : 'hover:bg-white'
-                            }`}
-                          >
-                            {emoji}
-                          </button>
-                        );
-                      })}
-
-                      <span
-                        aria-hidden="true"
-                        className="mx-0.5 h-4 w-px bg-slate-200"
-                      />
-
-                      <button
-                        ref={reactionAddBtnRef}
-                        type="button"
-                        onClick={() =>
-                          setShowReactionEmojiPicker((prev) => !prev)
-                        }
-                        aria-label="Choose custom emoji reaction"
-                        aria-expanded={showReactionEmojiPicker}
-                        className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors ${
-                          showReactionEmojiPicker
-                            ? 'bg-blue-100 text-blue-700'
-                            : 'text-slate-500 hover:bg-white hover:text-slate-800'
-                        }`}
-                      >
-                        <SmilePlus className="h-4 w-4" />
-                      </button>
-
-                      {showReactionEmojiPicker && (
-                        <div
-                          ref={reactionPickerRef}
-                          className="absolute bottom-11 left-0 z-30 w-[min(320px,calc(100vw-2rem))] rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden animate-dakbox-slide-up"
-                        >
-                          <EmojiPicker
-                            onEmojiClick={(emojiData) => {
-                              void handleToggleReaction(
-                                null,
-                                selectedEmail,
-                                emojiData.emoji
-                              );
-                            }}
-                            width="100%"
-                            height={280}
-                            lazyLoadEmojis
-                          />
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Quoted text from parent message if this email is a reply */}
-                  {selectedEmail.quotedText && (
-                    <div className="max-w-3xl pt-2">
-                      <button
-                        type="button"
-                        onClick={() => setShowDetailQuotedText((prev) => !prev)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900"
-                      >
-                        {showDetailQuotedText ? (
-                          <ChevronUp className="h-3.5 w-3.5" />
-                        ) : (
-                          <ChevronDown className="h-3.5 w-3.5" />
                         )}
-                        <span>
-                          {showDetailQuotedText
-                            ? 'Hide quoted message'
-                            : 'Show quoted message'}
-                        </span>
-                      </button>
+                      </div>
 
-                      {showDetailQuotedText && (
-                        <blockquote className="mt-3 rounded-xl border border-slate-200/90 bg-slate-50/75 p-4 text-xs leading-relaxed text-slate-600 whitespace-pre-wrap break-words">
-                          {selectedEmail.quotedText}
-                        </blockquote>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Bottom Reply Trigger or Inline Reply Composer */}
-                  <div ref={replySectionRef} className="max-w-3xl pt-4 border-t border-slate-100">
-                    {!replyOpen ? (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const defaultFrom =
-                            selectedEmail.folder === 'inbox' &&
-                            userAliases.includes(selectedEmail.recipientEmail)
-                              ? selectedEmail.recipientEmail
-                              : emailAddress;
-                          setReplyFromEmail(defaultFrom);
-                          handleOpenReply();
-                        }}
-                        className="inline-flex min-h-[42px] items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-700 shadow-2xs transition-all hover:bg-slate-50 hover:text-slate-900 hover:border-slate-300"
-                      >
-                        <Reply className="h-4 w-4 text-blue-600" />
-                        <span>Reply</span>
-                      </button>
-                    ) : (
-                      (() => {
-                        const meta = getReplyMeta(selectedEmail);
-                        const activeReplyFrom =
-                          replyFromEmail &&
-                          (replyFromEmail === emailAddress ||
-                            userAliases.includes(replyFromEmail))
-                            ? replyFromEmail
-                            : emailAddress;
-                        return (
-                          <form
-                            onSubmit={handleSendReply}
-                            className="relative rounded-2xl border border-slate-200 bg-slate-50/60 p-4 sm:p-5 shadow-xs space-y-4"
-                            noValidate
+                      <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 dark:border-slate-800 pb-5">
+                        <div className="flex items-start gap-3.5 min-w-0">
+                          <div
+                            className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full font-display text-sm font-bold shadow-xs ${getAvatarStyle(
+                              selectedEmail.senderEmail ||
+                                selectedEmail.senderName ||
+                                'D'
+                            )}`}
                           >
-                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/80 pb-3">
-                              <div className="min-w-0 space-y-1">
-                                <div className="flex items-center gap-2 text-xs text-slate-600">
-                                  <Reply className="h-3.5 w-3.5 text-blue-600 shrink-0" />
-                                  <span>Replying to</span>
-                                  <span className="font-mono font-semibold text-slate-900 truncate">
-                                    {meta.replyToEmail}
-                                  </span>
-                                </div>
-                                {userAliases.length > 0 && (
-                                  <div className="flex items-center gap-2 text-xs text-slate-600">
-                                    <span>From:</span>
-                                    <select
-                                      aria-label="Reply from address"
-                                      disabled={replySending}
-                                      value={activeReplyFrom}
-                                      onChange={(e) =>
-                                        setReplyFromEmail(e.target.value)
-                                      }
-                                      className="rounded-lg border border-slate-200 bg-white px-2 py-0.5 font-mono text-xs text-slate-800 focus:border-blue-600 focus:outline-none"
-                                    >
-                                      <option value={emailAddress}>
-                                        {emailAddress}
-                                      </option>
-                                      {userAliases.map((alias) => (
-                                        <option key={alias} value={alias}>
-                                          🎭 {alias}
-                                        </option>
-                                      ))}
-                                    </select>
-                                  </div>
-                                )}
-                                <p className="text-xs text-slate-500 truncate">
-                                  Subject:{' '}
-                                  <span className="font-medium text-slate-700">
-                                    {meta.replySubject}
-                                  </span>
-                                </p>
-                              </div>
-
-                              <button
-                                type="button"
-                                disabled={replySending}
-                                onClick={() => {
-                                  setReplyOpen(false);
-                                  setReplyFromEmail('');
-                                  setReplyDestructDurationSeconds(null);
-                                  setReplyError(null);
-                                  setShowReplyEmojiPicker(false);
-                                }}
-                                aria-label="Close reply box"
-                                className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-200/70 hover:text-slate-700 disabled:opacity-50"
-                              >
-                                <X className="h-4 w-4" />
-                              </button>
-                            </div>
-
-                            {replyError && (
-                              <div
-                                role="alert"
-                                className="flex items-start gap-2.5 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800"
-                              >
-                                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
-                                <span>{replyError}</span>
-                              </div>
+                            {getInitials(
+                              selectedEmail.senderName ||
+                                selectedEmail.senderEmail ||
+                                'D'
                             )}
-
-                            <div>
-                              <textarea
-                                ref={replyTextareaRef}
-                                rows={5}
-                                maxLength={10000}
-                                disabled={replySending}
-                                value={replyBody}
-                                onChange={(e) => {
-                                  setReplyBody(e.target.value);
-                                  syncReplyCursorPosition();
-                                  if (replyError) setReplyError(null);
-                                }}
-                                onClick={syncReplyCursorPosition}
-                                onKeyUp={syncReplyCursorPosition}
-                                onSelect={syncReplyCursorPosition}
-                                onBlur={syncReplyCursorPosition}
-                                placeholder={`Write your reply to ${meta.replyToName}...`}
-                                className="block w-full resize-y min-h-[130px] rounded-xl border border-slate-300 bg-white px-3.5 py-3 text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-100"
-                              />
-                            </div>
-
-                            {/* Collapsed Quoted Previous Message Preview */}
-                            <div>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setShowReplyQuotedPreview((prev) => !prev)
-                                }
-                                className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-slate-800"
-                              >
-                                {showReplyQuotedPreview ? (
-                                  <ChevronUp className="h-3.5 w-3.5" />
-                                ) : (
-                                  <ChevronDown className="h-3.5 w-3.5" />
-                                )}
-                                <span>
-                                  {showReplyQuotedPreview
-                                    ? 'Hide quoted previous message'
-                                    : 'Show quoted previous message'}
+                          </div>
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
+                              <span className="font-semibold text-slate-900 dark:text-slate-100">
+                                {selectedEmail.senderName ||
+                                  selectedEmail.senderEmail}
+                              </span>
+                              <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
+                                &lt;{selectedEmail.senderEmail}&gt;
+                              </span>
+                              {isVerifiedSystemMail(selectedEmail) && (
+                                <span className="inline-flex items-center gap-1 rounded-md border border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-500/15 px-2 py-0.5 text-xs font-semibold text-emerald-800 dark:text-emerald-300 whitespace-nowrap">
+                                  <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                                  <span>Verified DakBox System ✓</span>
                                 </span>
-                              </button>
-
-                              {showReplyQuotedPreview && (
-                                <blockquote className="mt-2 rounded-xl border border-slate-200 bg-white/90 p-3 text-xs leading-relaxed text-slate-600 whitespace-pre-wrap break-words">
-                                  {meta.quotedText}
-                                </blockquote>
                               )}
                             </div>
+                            <p className="text-xs text-slate-500 dark:text-slate-400">
+                              To:{' '}
+                              <span className="font-mono text-slate-700 dark:text-slate-300">
+                                {selectedEmail.recipientName
+                                  ? `${selectedEmail.recipientName} <${selectedEmail.recipientEmail}>`
+                                  : selectedEmail.recipientEmail}
+                              </span>
+                            </p>
+                          </div>
+                        </div>
 
-                            {showReplyEmojiPicker && (
+                        <div className="flex flex-col items-end gap-1.5 shrink-0">
+                          <time className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                            {formatFullTimestamp(selectedEmail.createdAt)}
+                          </time>
+
+                          {(selectedEmail.folder === 'sent' ||
+                            selectedEmail.previousFolder === 'sent') && (
+                            selectedEmail.isRead ? (
+                              <span
+                                title={
+                                  selectedEmail.readAt
+                                    ? `Seen on ${formatFullTimestamp(selectedEmail.readAt)}`
+                                    : 'Seen by recipient'
+                                }
+                                className="inline-flex items-center gap-1.5 rounded-full border border-blue-200 dark:border-blue-500/30 bg-blue-50 dark:bg-blue-500/15 px-2.5 py-0.5 text-xs font-semibold text-blue-700 dark:text-blue-300 whitespace-nowrap"
+                              >
+                                <span>Seen ✓✓</span>
+                                {selectedEmail.readAt && (
+                                  <span className="font-mono text-[11px] font-medium text-blue-600/90 dark:text-blue-300/80">
+                                    · {formatFullTimestamp(selectedEmail.readAt)}
+                                  </span>
+                                )}
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 px-2.5 py-0.5 text-xs font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                                <span>Delivered ✓</span>
+                              </span>
+                            )
+                          )}
+                        </div>
+                      </div>
+
+                      {!isVerifiedSystemMail(selectedEmail) &&
+                        containsExternalLinks(selectedEmail.body) && (
+                          <div
+                            role="note"
+                            className="flex items-start gap-2.5 rounded-xl border border-amber-200/90 dark:border-amber-500/30 bg-amber-50/80 dark:bg-amber-500/10 px-4 py-2.5 text-xs font-medium text-amber-900 dark:text-amber-200"
+                          >
+                            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                            <span>
+                              External links detected — be careful with external links from unknown senders.
+                            </span>
+                          </div>
+                        )}
+
+                      <div className="max-w-3xl text-[15px] leading-7 text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-words">
+                        {selectedEmail.body}
+                      </div>
+
+                      {/* Emoji Reactions Bar & Active Reaction Pills */}
+                      {selectedEmail.folder !== 'trash' && (
+                        <div className="max-w-3xl space-y-3 pt-1">
+                          {(() => {
+                            const entries = Object.entries(
+                              selectedEmail.reactions ?? {}
+                            ).filter(([, uids]) => uids.length > 0);
+                            if (entries.length === 0) return null;
+                            return (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {entries.map(([emoji, uids]) => {
+                                  const reactedByMe = uids.includes(
+                                    firebaseUser.uid
+                                  );
+                                  return (
+                                    <button
+                                      key={emoji}
+                                      type="button"
+                                      onClick={(e) =>
+                                        handleToggleReaction(
+                                          e,
+                                          selectedEmail,
+                                          emoji
+                                        )
+                                      }
+                                      title={
+                                        reactedByMe
+                                          ? 'Click to remove your reaction'
+                                          : 'Click to react'
+                                      }
+                                      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold transition-all hover:scale-105 ${
+                                        reactedByMe
+                                          ? 'border-blue-300 dark:border-blue-500/50 bg-blue-50 dark:bg-blue-500/20 text-blue-700 dark:text-blue-300 shadow-2xs'
+                                          : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700'
+                                      }`}
+                                    >
+                                      <span className="text-sm leading-none">
+                                        {emoji}
+                                      </span>
+                                      <span className="font-mono tabular-nums">
+                                        {uids.length}
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            );
+                          })()}
+
+                          <div className="relative inline-flex flex-wrap items-center gap-1 rounded-full border border-slate-200/90 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/80 px-2 py-1 shadow-2xs">
+                            {QUICK_REACTIONS.map((emoji) => {
+                              const uids =
+                                selectedEmail.reactions?.[emoji] ?? [];
+                              const reactedByMe = uids.includes(
+                                firebaseUser.uid
+                              );
+                              return (
+                                <button
+                                  key={emoji}
+                                  type="button"
+                                  onClick={(e) =>
+                                    handleToggleReaction(
+                                      e,
+                                      selectedEmail,
+                                      emoji
+                                    )
+                                  }
+                                  aria-label={`React with ${emoji}`}
+                                  aria-pressed={reactedByMe}
+                                  className={`flex h-8 w-8 items-center justify-center rounded-full text-base transition-all hover:scale-115 ${
+                                    reactedByMe
+                                      ? 'bg-blue-100 dark:bg-blue-500/25 ring-1 ring-blue-300 dark:ring-blue-500/50'
+                                      : 'hover:bg-white dark:hover:bg-slate-700'
+                                  }`}
+                                >
+                                  {emoji}
+                                </button>
+                              );
+                            })}
+
+                            <span
+                              aria-hidden="true"
+                              className="mx-0.5 h-4 w-px bg-slate-200 dark:bg-slate-700"
+                            />
+
+                            <button
+                              ref={reactionAddBtnRef}
+                              type="button"
+                              onClick={() =>
+                                setShowReactionEmojiPicker((prev) => !prev)
+                              }
+                              aria-label="Choose custom emoji reaction"
+                              aria-expanded={showReactionEmojiPicker}
+                              className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors ${
+                                showReactionEmojiPicker
+                                  ? 'bg-blue-100 dark:bg-blue-500/25 text-blue-700 dark:text-blue-300'
+                                  : 'text-slate-500 dark:text-slate-400 hover:bg-white dark:hover:bg-slate-700 hover:text-slate-800 dark:hover:text-slate-100'
+                              }`}
+                            >
+                              <SmilePlus className="h-4 w-4" />
+                            </button>
+
+                            {showReactionEmojiPicker && (
                               <div
-                                ref={replyPickerRef}
-                                className="absolute bottom-[68px] inset-x-2 sm:inset-x-auto sm:left-4 z-30 sm:w-[330px] rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden animate-dakbox-slide-up"
+                                ref={reactionPickerRef}
+                                className="absolute bottom-11 left-0 z-30 w-[min(320px,calc(100vw-2rem))] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl overflow-hidden animate-dakbox-slide-up"
                               >
                                 <EmojiPicker
-                                  onEmojiClick={handleReplyEmojiClick}
+                                  theme={isDark ? Theme.DARK : Theme.LIGHT}
+                                  onEmojiClick={(emojiData) => {
+                                    void handleToggleReaction(
+                                      null,
+                                      selectedEmail,
+                                      emojiData.emoji
+                                    );
+                                  }}
                                   width="100%"
                                   height={280}
                                   lazyLoadEmojis
                                 />
                               </div>
                             )}
+                          </div>
+                        </div>
+                      )}
 
-                            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <button
-                                  ref={replyEmojiBtnRef}
-                                  type="button"
-                                  disabled={replySending}
-                                  onClick={() =>
-                                    setShowReplyEmojiPicker((prev) => !prev)
-                                  }
-                                  aria-label="Toggle emoji picker for reply"
-                                  aria-expanded={showReplyEmojiPicker}
-                                  className={`min-h-[38px] inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                                    showReplyEmojiPicker
-                                      ? 'border-blue-200 bg-blue-50 text-blue-700'
-                                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
-                                  } disabled:opacity-50`}
-                                >
-                                  <Smile className="h-4 w-4 text-orange-500" />
-                                  <span>Emoji</span>
-                                </button>
+                      {/* Quoted text from parent message if this email is a reply */}
+                      {selectedEmail.quotedText && (
+                        <div className="max-w-3xl pt-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setShowDetailQuotedText((prev) => !prev)
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 transition-colors hover:bg-slate-100 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white"
+                          >
+                            {showDetailQuotedText ? (
+                              <ChevronUp className="h-3.5 w-3.5" />
+                            ) : (
+                              <ChevronDown className="h-3.5 w-3.5" />
+                            )}
+                            <span>
+                              {showDetailQuotedText
+                                ? 'Hide quoted message'
+                                : 'Show quoted message'}
+                            </span>
+                          </button>
 
-                                <div
-                                  className={`relative inline-flex min-h-[38px] items-center rounded-xl border transition-colors ${
-                                    replyDestructDurationSeconds !== null
-                                      ? 'border-amber-200 bg-amber-50/90 text-amber-900'
-                                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
-                                  }`}
-                                >
-                                  <Hourglass
-                                    className={`pointer-events-none ml-2.5 h-3.5 w-3.5 shrink-0 ${
-                                      replyDestructDurationSeconds !== null
-                                        ? 'text-amber-600'
-                                        : 'text-slate-400'
-                                    }`}
-                                  />
-                                  <select
-                                    aria-label="Self-destruct timer for reply"
-                                    disabled={replySending}
-                                    value={
-                                      replyDestructDurationSeconds === null
-                                        ? ''
-                                        : String(replyDestructDurationSeconds)
-                                    }
-                                    onChange={(e) => {
-                                      const raw = e.target.value;
-                                      setReplyDestructDurationSeconds(
-                                        raw
-                                          ? (Number(
-                                              raw
-                                            ) as DestructDurationSeconds)
-                                          : null
-                                      );
-                                    }}
-                                    className="min-h-[36px] appearance-none bg-transparent pl-1.5 pr-7 py-1 text-xs font-medium focus:outline-none disabled:opacity-50 cursor-pointer"
-                                  >
-                                    {DESTRUCT_TIMER_OPTIONS.map((option) => (
-                                      <option
-                                        key={option.label}
-                                        value={
-                                          option.value === null
-                                            ? ''
-                                            : String(option.value)
-                                        }
-                                      >
-                                        {option.label}
-                                      </option>
-                                    ))}
-                                  </select>
-                                  <ChevronDown className="pointer-events-none absolute right-2 h-3.5 w-3.5 opacity-60" />
-                                </div>
+                          {showDetailQuotedText && (
+                            <blockquote className="mt-3 rounded-xl border border-slate-200/90 dark:border-slate-700 bg-slate-50/75 dark:bg-slate-950/60 p-4 text-xs leading-relaxed text-slate-600 dark:text-slate-400 whitespace-pre-wrap break-words">
+                              {selectedEmail.quotedText}
+                            </blockquote>
+                          )}
+                        </div>
+                      )}
 
-                                <span className="font-mono text-[11px] tabular-nums text-slate-400">
-                                  {replyBody.length.toLocaleString()} / 10,000
-                                </span>
-                              </div>
+                      {/* Bottom Reply Trigger or Inline Reply Composer */}
+                      {selectedEmail.folder !== 'trash' && (
+                        <div
+                          ref={replySectionRef}
+                          className="max-w-3xl pt-4 border-t border-slate-100 dark:border-slate-800"
+                        >
+                          {!replyOpen ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const defaultFrom =
+                                  selectedEmail.folder === 'inbox' &&
+                                  userAliases.includes(
+                                    selectedEmail.recipientEmail
+                                  )
+                                    ? selectedEmail.recipientEmail
+                                    : emailAddress;
+                                setReplyFromEmail(defaultFrom);
+                                handleOpenReply();
+                              }}
+                              className="inline-flex min-h-[42px] items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 text-sm font-semibold text-slate-700 dark:text-slate-200 shadow-2xs transition-all hover:bg-slate-50 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white hover:border-slate-300 dark:hover:border-slate-600"
+                            >
+                              <Reply className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+                              <span>Reply</span>
+                            </button>
+                          ) : (
+                            (() => {
+                              const meta = getReplyMeta(selectedEmail);
+                              const activeReplyFrom =
+                                replyFromEmail &&
+                                (replyFromEmail === emailAddress ||
+                                  userAliases.includes(replyFromEmail))
+                                  ? replyFromEmail
+                                  : emailAddress;
+                              return (
+                                <form
+                                  onSubmit={handleSendReply}
+                                  className="relative rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-950/60 p-4 sm:p-5 shadow-xs space-y-4"
+                                  noValidate
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/80 dark:border-slate-800 pb-3">
+                                    <div className="min-w-0 space-y-1">
+                                      <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
+                                        <Reply className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                                        <span>Replying to</span>
+                                        <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                          {meta.replyToEmail}
+                                        </span>
+                                      </div>
+                                      {userAliases.length > 0 && (
+                                        <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
+                                          <span>From:</span>
+                                          <select
+                                            aria-label="Reply from address"
+                                            disabled={replySending}
+                                            value={activeReplyFrom}
+                                            onChange={(e) =>
+                                              setReplyFromEmail(e.target.value)
+                                            }
+                                            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-0.5 font-mono text-xs text-slate-800 dark:text-slate-200 focus:border-blue-600 focus:outline-none"
+                                          >
+                                            <option value={emailAddress}>
+                                              {emailAddress}
+                                            </option>
+                                            {userAliases.map((alias) => (
+                                              <option key={alias} value={alias}>
+                                                🎭 {alias}
+                                              </option>
+                                            ))}
+                                          </select>
+                                        </div>
+                                      )}
+                                      <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                                        Subject:{' '}
+                                        <span className="font-medium text-slate-700 dark:text-slate-300">
+                                          {meta.replySubject}
+                                        </span>
+                                      </p>
+                                    </div>
 
-                              <div className="flex items-center gap-2">
-                                <button
-                                  type="button"
-                                  disabled={replySending}
-                                  onClick={() => {
-                                    setReplyOpen(false);
-                                    setReplyDestructDurationSeconds(null);
-                                    setReplyError(null);
-                                    setShowReplyEmojiPicker(false);
-                                  }}
-                                  className="min-h-[38px] rounded-xl border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50"
-                                >
-                                  Cancel
-                                </button>
-                                <button
-                                  type="submit"
-                                  disabled={replySending}
-                                  className="min-h-[38px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-1.5 text-xs font-semibold text-white shadow-sm shadow-blue-600/20 transition-all hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-70 whitespace-nowrap"
-                                >
-                                  {replySending ? (
-                                    <>
-                                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                      <span>Sending reply...</span>
-                                    </>
-                                  ) : (
-                                    <>
-                                      <Send className="h-3.5 w-3.5" />
-                                      <span>Send Reply</span>
-                                    </>
+                                    <button
+                                      type="button"
+                                      disabled={replySending}
+                                      onClick={() => {
+                                        setReplyOpen(false);
+                                        setReplyFromEmail('');
+                                        setReplyDestructDurationSeconds(null);
+                                        setReplyError(null);
+                                        setShowReplyEmojiPicker(false);
+                                      }}
+                                      aria-label="Close reply box"
+                                      className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 dark:text-slate-500 transition-colors hover:bg-slate-200/70 dark:hover:bg-slate-800 hover:text-slate-700 dark:hover:text-slate-200 disabled:opacity-50"
+                                    >
+                                      <X className="h-4 w-4" />
+                                    </button>
+                                  </div>
+
+                                  {replyError && (
+                                    <div
+                                      role="alert"
+                                      className="flex items-start gap-2.5 rounded-xl border border-red-200 dark:border-red-500/30 bg-red-50 dark:bg-red-500/10 px-3.5 py-2.5 text-xs text-red-800 dark:text-red-300"
+                                    >
+                                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
+                                      <span>{replyError}</span>
+                                    </div>
                                   )}
-                                </button>
-                              </div>
-                            </div>
-                          </form>
-                        );
-                      })()
-                    )}
+
+                                  <div>
+                                    <textarea
+                                      ref={replyTextareaRef}
+                                      rows={5}
+                                      maxLength={10000}
+                                      disabled={replySending}
+                                      value={replyBody}
+                                      onChange={(e) => {
+                                        setReplyBody(e.target.value);
+                                        syncReplyCursorPosition();
+                                        if (replyError) setReplyError(null);
+                                      }}
+                                      onClick={syncReplyCursorPosition}
+                                      onKeyUp={syncReplyCursorPosition}
+                                      onSelect={syncReplyCursorPosition}
+                                      onBlur={syncReplyCursorPosition}
+                                      placeholder={`Write your reply to ${meta.replyToName}...`}
+                                      className="block w-full resize-y min-h-[130px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-3 text-sm leading-relaxed text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-100 dark:disabled:bg-slate-800"
+                                    />
+                                  </div>
+
+                                  {/* Collapsed Quoted Previous Message Preview */}
+                                  <div>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setShowReplyQuotedPreview(
+                                          (prev) => !prev
+                                        )
+                                      }
+                                      className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
+                                    >
+                                      {showReplyQuotedPreview ? (
+                                        <ChevronUp className="h-3.5 w-3.5" />
+                                      ) : (
+                                        <ChevronDown className="h-3.5 w-3.5" />
+                                      )}
+                                      <span>
+                                        {showReplyQuotedPreview
+                                          ? 'Hide quoted previous message'
+                                          : 'Show quoted previous message'}
+                                      </span>
+                                    </button>
+
+                                    {showReplyQuotedPreview && (
+                                      <blockquote className="mt-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white/90 dark:bg-slate-900/90 p-3 text-xs leading-relaxed text-slate-600 dark:text-slate-400 whitespace-pre-wrap break-words">
+                                        {meta.quotedText}
+                                      </blockquote>
+                                    )}
+                                  </div>
+
+                                  {showReplyEmojiPicker && (
+                                    <div
+                                      ref={replyPickerRef}
+                                      className="absolute bottom-[68px] inset-x-2 sm:inset-x-auto sm:left-4 z-30 sm:w-[330px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl overflow-hidden animate-dakbox-slide-up"
+                                    >
+                                      <EmojiPicker
+                                        theme={isDark ? Theme.DARK : Theme.LIGHT}
+                                        onEmojiClick={handleReplyEmojiClick}
+                                        width="100%"
+                                        height={280}
+                                        lazyLoadEmojis
+                                      />
+                                    </div>
+                                  )}
+
+                                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <button
+                                        ref={replyEmojiBtnRef}
+                                        type="button"
+                                        disabled={replySending}
+                                        onClick={() =>
+                                          setShowReplyEmojiPicker(
+                                            (prev) => !prev
+                                          )
+                                        }
+                                        aria-label="Toggle emoji picker for reply"
+                                        aria-expanded={showReplyEmojiPicker}
+                                        className={`min-h-[38px] inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                                          showReplyEmojiPicker
+                                            ? 'border-blue-200 dark:border-blue-500/40 bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300'
+                                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
+                                        } disabled:opacity-50`}
+                                      >
+                                        <Smile className="h-4 w-4 text-orange-500" />
+                                        <span>Emoji</span>
+                                      </button>
+
+                                      <div
+                                        className={`relative inline-flex min-h-[38px] items-center rounded-xl border transition-colors ${
+                                          replyDestructDurationSeconds !== null
+                                            ? 'border-amber-200 dark:border-amber-500/30 bg-amber-50/90 dark:bg-amber-500/15 text-amber-900 dark:text-amber-200'
+                                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
+                                        }`}
+                                      >
+                                        <Hourglass
+                                          className={`pointer-events-none ml-2.5 h-3.5 w-3.5 shrink-0 ${
+                                            replyDestructDurationSeconds !==
+                                            null
+                                              ? 'text-amber-600 dark:text-amber-400'
+                                              : 'text-slate-400 dark:text-slate-500'
+                                          }`}
+                                        />
+                                        <select
+                                          aria-label="Self-destruct timer for reply"
+                                          disabled={replySending}
+                                          value={
+                                            replyDestructDurationSeconds ===
+                                            null
+                                              ? ''
+                                              : String(
+                                                  replyDestructDurationSeconds
+                                                )
+                                          }
+                                          onChange={(e) => {
+                                            const raw = e.target.value;
+                                            setReplyDestructDurationSeconds(
+                                              raw
+                                                ? (Number(
+                                                    raw
+                                                  ) as DestructDurationSeconds)
+                                                : null
+                                            );
+                                          }}
+                                          className="min-h-[36px] appearance-none bg-transparent pl-1.5 pr-7 py-1 text-xs font-medium focus:outline-none disabled:opacity-50 cursor-pointer dark:text-slate-100"
+                                        >
+                                          {DESTRUCT_TIMER_OPTIONS.map(
+                                            (option) => (
+                                              <option
+                                                key={option.label}
+                                                value={
+                                                  option.value === null
+                                                    ? ''
+                                                    : String(option.value)
+                                                }
+                                              >
+                                                {option.label}
+                                              </option>
+                                            )
+                                          )}
+                                        </select>
+                                        <ChevronDown className="pointer-events-none absolute right-2 h-3.5 w-3.5 opacity-60" />
+                                      </div>
+
+                                      <span className="font-mono text-[11px] tabular-nums text-slate-400 dark:text-slate-500">
+                                        {replyBody.length.toLocaleString()} /
+                                        10,000
+                                      </span>
+                                    </div>
+
+                                    <div className="flex items-center gap-2">
+                                      <button
+                                        type="button"
+                                        disabled={replySending}
+                                        onClick={() => {
+                                          setReplyOpen(false);
+                                          setReplyDestructDurationSeconds(null);
+                                          setReplyError(null);
+                                          setShowReplyEmojiPicker(false);
+                                        }}
+                                        className="min-h-[38px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50"
+                                      >
+                                        Cancel
+                                      </button>
+                                      <button
+                                        type="submit"
+                                        disabled={replySending}
+                                        className="min-h-[38px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-1.5 text-xs font-semibold text-white shadow-sm shadow-blue-600/20 transition-all hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-70 whitespace-nowrap"
+                                      >
+                                        {replySending ? (
+                                          <>
+                                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                            <span>Sending reply...</span>
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Send className="h-3.5 w-3.5" />
+                                            <span>Send Reply</span>
+                                          </>
+                                        )}
+                                      </button>
+                                    </div>
+                                  </div>
+                                </form>
+                              );
+                            })()
+                          )}
+                        </div>
+                      )}
+                    </article>
+                  </>
+                ) : (
+                  <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+                    <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-400 dark:text-slate-500 shadow-2xs">
+                      <Mail className="h-6 w-6" />
+                    </div>
+                    <h2 className="mt-4 font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                      Select an email to read
+                    </h2>
+                    <p className="mt-1.5 max-w-xs text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                      Choose a conversation from {folderLabel} to preview it here, or press{' '}
+                      <kbd className="rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                        C
+                      </kbd>{' '}
+                      to compose a new message.
+                    </p>
                   </div>
-                </article>
-              </div>
-            ) : (
-              /* Email List View */
-              <div className="flex flex-1 flex-col">
-                <div className="flex items-center justify-between gap-4 border-b border-slate-200/80 bg-slate-50/40 px-5 py-3.5">
-                  <div className="flex items-center gap-3">
-                    <h1 className="font-display text-base font-semibold tracking-tight text-slate-900">
+                )}
+              </section>
+            )}
+            {/* Email List Pane */}
+            {(!selectedEmail || desktopSplitView) && (
+              <section
+                aria-label={`${folderLabel} message list`}
+                className={`${
+                  selectedEmail && desktopSplitView
+                    ? 'hidden lg:flex'
+                    : 'flex'
+                } flex-1 flex-col min-w-0 ${
+                  desktopSplitView
+                    ? 'lg:order-1 lg:flex-none lg:w-[390px] xl:w-[430px] lg:border-r lg:border-slate-200/80 dark:lg:border-slate-800 lg:h-full lg:overflow-y-auto'
+                    : ''
+                }`}
+              >
+                <div className="sticky top-0 z-10 flex items-center justify-between gap-3 border-b border-slate-200/80 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-900/95 backdrop-blur-sm px-4 sm:px-5 py-3.5">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <h1 className="font-display text-base font-semibold tracking-tight text-slate-900 dark:text-slate-100 truncate">
                       {folderLabel}
                     </h1>
-                    <span className="font-mono text-xs tabular-nums text-slate-500">
+                    <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
                       {visibleEmails.length}{' '}
                       {visibleEmails.length === 1 ? 'message' : 'messages'}
                     </span>
                   </div>
 
-                  {activeFolder === 'vault' && vaultUnlocked && (
-                    <button
-                      type="button"
-                      onClick={handleLockVault}
-                      className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-800 transition-colors hover:bg-emerald-100 whitespace-nowrap shrink-0"
-                    >
-                      <Lock className="h-3.5 w-3.5" />
-                      <span>Lock Vault</span>
-                    </button>
-                  )}
+                  <div className="flex items-center gap-2 shrink-0">
+                    {activeFolder === 'vault' && vaultUnlocked && (
+                      <button
+                        type="button"
+                        onClick={handleLockVault}
+                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50 dark:bg-emerald-500/15 px-3 py-1 text-xs font-semibold text-emerald-800 dark:text-emerald-300 transition-colors hover:bg-emerald-100 dark:hover:bg-emerald-500/25 whitespace-nowrap shrink-0"
+                      >
+                        <Lock className="h-3.5 w-3.5" />
+                        <span>Lock Vault</span>
+                      </button>
+                    )}
+
+                    {activeFolder === 'trash' && trashEmailCount > 0 && (
+                      <button
+                        type="button"
+                        disabled={emptyingTrash}
+                        onClick={() => setConfirmEmptyTrashOpen(true)}
+                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-red-200 dark:border-red-500/30 bg-red-50 dark:bg-red-500/15 px-3 py-1 text-xs font-semibold text-red-700 dark:text-red-300 transition-colors hover:bg-red-100 dark:hover:bg-red-500/25 disabled:opacity-60 whitespace-nowrap shrink-0"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>Empty Trash</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {emailsLoading ? (
-                  <div className="divide-y divide-slate-200/80" aria-busy="true" aria-label="Loading emails">
-                    {[0, 1, 2, 3, 4].map((row) => (
+                  <div
+                    className="divide-y divide-slate-200/80 dark:divide-slate-800"
+                    aria-busy="true"
+                    aria-label="Loading emails"
+                  >
+                    {[0, 1, 2, 3, 4, 5].map((row) => (
                       <div
                         key={row}
-                        className="flex items-center gap-4 px-5 py-4 animate-pulse"
+                        className="flex items-center gap-3.5 px-4 sm:px-5 py-4"
                       >
-                        <div className="h-5 w-5 rounded bg-slate-200/80 shrink-0" />
-                        <div className="h-9 w-9 rounded-full bg-slate-200/80 shrink-0" />
-                        <div className="h-4 w-28 rounded bg-slate-200/80 shrink-0" />
-                        <div className="h-4 flex-1 rounded bg-slate-200/60" />
-                        <div className="h-3.5 w-14 rounded bg-slate-200/80 shrink-0" />
+                        <div className="dakbox-shimmer h-5 w-5 rounded bg-slate-200/80 dark:bg-slate-800 shrink-0" />
+                        <div className="dakbox-shimmer h-9 w-9 rounded-full bg-slate-200/80 dark:bg-slate-800 shrink-0" />
+                        <div className="min-w-0 flex-1 space-y-2">
+                          <div className="flex items-center justify-between gap-3">
+                            <div className="dakbox-shimmer h-3.5 w-28 rounded bg-slate-200/90 dark:bg-slate-800" />
+                            <div className="dakbox-shimmer h-3 w-12 rounded bg-slate-200/70 dark:bg-slate-800/80 shrink-0" />
+                          </div>
+                          <div className="dakbox-shimmer h-3.5 w-4/5 rounded bg-slate-200/70 dark:bg-slate-800/75" />
+                        </div>
                       </div>
                     ))}
                   </div>
                 ) : emailsError ? (
                   <div className="flex flex-1 flex-col items-center justify-center px-6 py-16 text-center">
-                    <p className="text-sm font-medium text-red-700">
+                    <p className="text-sm font-medium text-red-700 dark:text-red-400">
                       {emailsError}
                     </p>
                   </div>
                 ) : visibleEmails.length === 0 ? (
                   <div className="flex flex-1 flex-col items-center justify-center px-6 py-16 text-center">
-                    <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-100 text-slate-500">
+                    <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
                       {searchQuery ? (
                         <Search className="h-5 w-5" />
                       ) : activeFolder === 'starred' ? (
@@ -3581,13 +4602,15 @@ export function MailboxHome({
                       ) : activeFolder === 'sent' ? (
                         <Send className="h-5 w-5" />
                       ) : activeFolder === 'vault' ? (
-                        <Lock className="h-5 w-5 text-emerald-600" />
+                        <Lock className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
+                      ) : activeFolder === 'trash' ? (
+                        <Trash2 className="h-5 w-5 text-rose-500 dark:text-rose-400" />
                       ) : (
                         <Inbox className="h-5 w-5" />
                       )}
                     </div>
 
-                    <h2 className="mt-4 font-display text-lg font-semibold text-slate-900">
+                    <h2 className="mt-4 font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
                       {searchQuery
                         ? 'No matching emails'
                         : activeFolder === 'inbox'
@@ -3596,10 +4619,12 @@ export function MailboxHome({
                             ? 'No starred emails'
                             : activeFolder === 'vault'
                               ? 'Your Secret Vault is empty'
-                              : 'No sent emails yet'}
+                              : activeFolder === 'trash'
+                                ? 'Trash is empty'
+                                : 'No sent emails yet'}
                     </h2>
 
-                    <p className="mt-1.5 max-w-sm text-sm leading-relaxed text-slate-600">
+                    <p className="mt-1.5 max-w-sm text-sm leading-relaxed text-slate-600 dark:text-slate-400">
                       {searchQuery
                         ? `No messages in ${folderLabel} matched "${searchQuery}".`
                         : activeFolder === 'inbox'
@@ -3608,7 +4633,9 @@ export function MailboxHome({
                             ? 'Star important conversations to find them quickly here.'
                             : activeFolder === 'vault'
                               ? 'Open any email and click "Move to Vault 🔐" to hide sensitive messages behind your 4-digit PIN.'
-                              : 'Messages you send to other DakBox users will appear in Sent.'}
+                              : activeFolder === 'trash'
+                                ? 'Deleted emails appear here until you restore them or remove them permanently.'
+                                : 'Messages you send to other DakBox users will appear in Sent.'}
                     </p>
 
                     <div className="mt-6">
@@ -3616,11 +4643,11 @@ export function MailboxHome({
                         <button
                           type="button"
                           onClick={() => setSearchQuery('')}
-                          className="min-h-[40px] rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 shadow-2xs transition-colors hover:bg-slate-50"
+                          className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 shadow-2xs transition-colors hover:bg-slate-50 dark:hover:bg-slate-700"
                         >
                           Clear search
                         </button>
-                      ) : (
+                      ) : activeFolder !== 'trash' ? (
                         <button
                           type="button"
                           onClick={() => setComposeOpen(true)}
@@ -3629,29 +4656,30 @@ export function MailboxHome({
                           <Plus className="h-4 w-4" />
                           <span>Compose Message</span>
                         </button>
-                      )}
+                      ) : null}
                     </div>
                   </div>
                 ) : (
                   <ul
                     role="list"
-                    className="divide-y divide-slate-200/75"
+                    className="divide-y divide-slate-200/75 dark:divide-slate-800"
                   >
                     {visibleEmails.map((emailItem) => {
-                      const isUnread =
-                        emailItem.folder !== 'sent' && !emailItem.isRead;
-                      const avatarName =
-                        emailItem.folder === 'sent'
-                          ? emailItem.recipientName || emailItem.recipientEmail
-                          : emailItem.senderName || emailItem.senderEmail;
-                      const avatarSeed =
-                        emailItem.folder === 'sent'
-                          ? emailItem.recipientEmail || avatarName
-                          : emailItem.senderEmail || avatarName;
-                      const primaryParty =
-                        emailItem.folder === 'sent'
-                          ? `To: ${emailItem.recipientName || emailItem.recipientEmail}`
-                          : emailItem.senderName || emailItem.senderEmail;
+                      const isSentCopy =
+                        emailItem.folder === 'sent' ||
+                        (emailItem.folder === 'trash' &&
+                          emailItem.previousFolder === 'sent');
+                      const isUnread = !isSentCopy && !emailItem.isRead;
+                      const isSelected = selectedEmail?.id === emailItem.id;
+                      const avatarName = isSentCopy
+                        ? emailItem.recipientName || emailItem.recipientEmail
+                        : emailItem.senderName || emailItem.senderEmail;
+                      const avatarSeed = isSentCopy
+                        ? emailItem.recipientEmail || avatarName
+                        : emailItem.senderEmail || avatarName;
+                      const primaryParty = isSentCopy
+                        ? `To: ${emailItem.recipientName || emailItem.recipientEmail}`
+                        : emailItem.senderName || emailItem.senderEmail;
                       const rowReactions = Object.entries(
                         emailItem.reactions ?? {}
                       ).filter(([, uids]) => uids.length > 0);
@@ -3671,8 +4699,12 @@ export function MailboxHome({
                                 handleOpenEmail(emailItem);
                               }
                             }}
-                            className={`group flex items-center gap-3 sm:gap-3.5 px-4 sm:px-5 py-3.5 cursor-pointer transition-all duration-150 hover:bg-blue-50/40 focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-blue-600 ${
-                              isUnread ? 'bg-white' : 'bg-slate-50/45'
+                            className={`group flex items-start sm:items-center gap-3 px-4 sm:px-5 py-3.5 cursor-pointer transition-all duration-150 focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-blue-600 ${
+                              isSelected
+                                ? 'bg-blue-50/80 dark:bg-blue-500/15 ring-1 ring-inset ring-blue-500/20 dark:ring-blue-400/25'
+                                : isUnread
+                                  ? 'bg-white dark:bg-slate-900 hover:bg-blue-50/40 dark:hover:bg-slate-800/70'
+                                  : 'bg-slate-50/45 dark:bg-slate-950/40 hover:bg-blue-50/40 dark:hover:bg-slate-800/70'
                             }`}
                           >
                             <button
@@ -3683,13 +4715,13 @@ export function MailboxHome({
                                   ? 'Remove star'
                                   : 'Star email'
                               }
-                              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 transition-all hover:bg-slate-200/60 hover:scale-105"
+                              className="mt-0.5 sm:mt-0 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 dark:text-slate-500 transition-all hover:bg-slate-200/60 dark:hover:bg-slate-700 hover:scale-105"
                             >
                               <Star
                                 className={`h-4 w-4 ${
                                   emailItem.isStarred
                                     ? 'fill-amber-400 text-amber-500'
-                                    : 'text-slate-300 group-hover:text-slate-400'
+                                    : 'text-slate-300 dark:text-slate-600 group-hover:text-slate-400 dark:group-hover:text-slate-400'
                                 }`}
                               />
                             </button>
@@ -3703,30 +4735,74 @@ export function MailboxHome({
                               {getInitials(avatarName)}
                             </div>
 
-                            <div className="min-w-0 flex-1 grid grid-cols-1 md:grid-cols-12 md:items-center gap-1.5 md:gap-4">
-                              <div className="md:col-span-3 min-w-0 flex items-center gap-2">
-                                <p
-                                  className={`truncate text-sm ${
-                                    isUnread
-                                      ? 'font-semibold text-slate-900'
-                                      : 'font-medium text-slate-700'
-                                  }`}
-                                >
-                                  {primaryParty}
-                                </p>
+                            <div
+                              className={`min-w-0 flex-1 ${
+                                desktopSplitView
+                                  ? 'flex flex-col gap-1 lg:block lg:space-y-1'
+                                  : 'grid grid-cols-1 md:grid-cols-12 md:items-center gap-1.5 md:gap-4'
+                              }`}
+                            >
+                              <div
+                                className={
+                                  desktopSplitView
+                                    ? 'flex items-center justify-between gap-2 min-w-0'
+                                    : 'md:col-span-3 min-w-0 flex items-center gap-2'
+                                }
+                              >
+                                <div className="min-w-0 flex items-center gap-2">
+                                  {isUnread && (
+                                    <span
+                                      aria-hidden="true"
+                                      className="h-2 w-2 rounded-full bg-blue-600 dark:bg-blue-400 shrink-0"
+                                    />
+                                  )}
+                                  <p
+                                    className={`truncate text-sm ${
+                                      isUnread
+                                        ? 'font-semibold text-slate-900 dark:text-white'
+                                        : 'font-medium text-slate-700 dark:text-slate-300'
+                                    }`}
+                                  >
+                                    {primaryParty}
+                                  </p>
+                                </div>
+
+                                {desktopSplitView && (
+                                  <span
+                                    className={`hidden lg:inline font-mono text-[11px] tabular-nums whitespace-nowrap shrink-0 ${
+                                      isUnread
+                                        ? 'font-semibold text-blue-700 dark:text-blue-400'
+                                        : 'text-slate-500 dark:text-slate-400'
+                                    }`}
+                                  >
+                                    {formatEmailTimestamp(emailItem.createdAt)}
+                                  </span>
+                                )}
                               </div>
 
-                              <div className="md:col-span-6 min-w-0 space-y-1">
+                              <div
+                                className={
+                                  desktopSplitView
+                                    ? 'min-w-0 space-y-1'
+                                    : 'md:col-span-6 min-w-0 space-y-1'
+                                }
+                              >
                                 <div className="flex items-baseline gap-2 min-w-0">
                                   <span
                                     className={`truncate text-sm ${
                                       isUnread
-                                        ? 'font-semibold text-slate-900'
-                                        : 'font-normal text-slate-800'
+                                        ? 'font-semibold text-slate-900 dark:text-slate-100'
+                                        : 'font-normal text-slate-800 dark:text-slate-200'
                                     }`}
                                   >
                                     {emailItem.subject || '(No subject)'}
                                   </span>
+                                  {isVerifiedSystemMail(emailItem) && (
+                                    <span className="shrink-0 inline-flex items-center gap-1 rounded-md border border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-emerald-800 dark:text-emerald-300 whitespace-nowrap">
+                                      <ShieldCheck className="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                                      <span>Verified DakBox System ✓</span>
+                                    </span>
+                                  )}
                                   {emailItem.destructDurationSeconds != null && (
                                     <span
                                       title={
@@ -3734,26 +4810,36 @@ export function MailboxHome({
                                           ? `Self-destructs in ${formatCountdown(emailItem.expiresAt, nowMs)}`
                                           : `Self-destruct (${getDestructDurationLabel(emailItem.destructDurationSeconds)})`
                                       }
-                                      className="shrink-0 inline-flex items-center gap-1 rounded-md border border-amber-200/90 bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 whitespace-nowrap"
+                                      className="shrink-0 inline-flex items-center gap-1 rounded-md border border-amber-200/90 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300 whitespace-nowrap"
                                     >
                                       ⏳ Self-destruct
                                     </span>
                                   )}
                                   {emailItem.isEdited && (
-                                    <span className="shrink-0 text-[11px] font-medium text-amber-600">
+                                    <span className="shrink-0 text-[11px] font-medium text-amber-600 dark:text-amber-400">
                                       (Edited)
                                     </span>
                                   )}
-                                  <span
-                                    aria-hidden="true"
-                                    className="hidden sm:inline text-slate-300 shrink-0"
-                                  >
-                                    —
-                                  </span>
-                                  <span className="hidden sm:inline truncate text-sm font-normal text-slate-500">
-                                    {emailItem.body.replace(/\s+/g, ' ').trim()}
-                                  </span>
+                                  {!desktopSplitView && (
+                                    <>
+                                      <span
+                                        aria-hidden="true"
+                                        className="hidden sm:inline text-slate-300 dark:text-slate-600 shrink-0"
+                                      >
+                                        —
+                                      </span>
+                                      <span className="hidden sm:inline truncate text-sm font-normal text-slate-500 dark:text-slate-400">
+                                        {emailItem.body.replace(/\s+/g, ' ').trim()}
+                                      </span>
+                                    </>
+                                  )}
                                 </div>
+
+                                {desktopSplitView && (
+                                  <p className="hidden lg:block truncate text-xs text-slate-500 dark:text-slate-400">
+                                    {emailItem.body.replace(/\s+/g, ' ').trim()}
+                                  </p>
+                                )}
 
                                 {rowReactions.length > 0 && (
                                   <div className="flex flex-wrap items-center gap-1">
@@ -3774,8 +4860,8 @@ export function MailboxHome({
                                           }
                                           className={`inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[11px] font-medium transition-colors ${
                                             reactedByMe
-                                              ? 'border-blue-300 bg-blue-50 text-blue-700'
-                                              : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
+                                              ? 'border-blue-300 dark:border-blue-500/50 bg-blue-50 dark:bg-blue-500/20 text-blue-700 dark:text-blue-300'
+                                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700'
                                           }`}
                                         >
                                           <span className="leading-none">
@@ -3791,58 +4877,139 @@ export function MailboxHome({
                                 )}
                               </div>
 
-                              <div className="md:col-span-3 flex flex-wrap items-center justify-start md:justify-end gap-2">
-                                {emailItem.folder === 'sent' && (
-                                  emailItem.isRead ? (
-                                    <span
-                                      title={
-                                        emailItem.readAt
-                                          ? `Seen on ${formatFullTimestamp(emailItem.readAt)}`
-                                          : 'Seen by recipient'
-                                      }
-                                      className="inline-flex items-center rounded-md border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[11px] font-semibold text-blue-700 whitespace-nowrap"
-                                    >
-                                      Seen ✓✓
-                                    </span>
-                                  ) : (
-                                    <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600 whitespace-nowrap">
-                                      Delivered ✓
-                                    </span>
-                                  )
-                                )}
+                              <div
+                                className={`flex flex-wrap items-center gap-2 ${
+                                  desktopSplitView
+                                    ? 'justify-between pt-0.5'
+                                    : 'md:col-span-3 justify-start md:justify-end'
+                                }`}
+                              >
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {emailItem.folder === 'trash' &&
+                                    emailItem.previousFolder && (
+                                      <span className="inline-flex items-center rounded-md border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                                        From{' '}
+                                        {emailItem.previousFolder === 'vault'
+                                          ? 'Vault 🔐'
+                                          : emailItem.previousFolder === 'sent'
+                                            ? 'Sent'
+                                            : 'Inbox'}
+                                      </span>
+                                    )}
 
-                                {canManageSent && (
-                                  <div className="flex items-center gap-1">
-                                    <button
-                                      type="button"
-                                      onClick={(e) =>
-                                        handleStartEditEmail(e, emailItem)
-                                      }
-                                      title="Edit sent email"
-                                      aria-label="Edit sent email"
-                                      className="flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 transition-colors hover:border-slate-300 hover:bg-slate-100 hover:text-slate-900"
-                                    >
-                                      <Pencil className="h-3.5 w-3.5" />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={(e) =>
-                                        handleRequestUnsend(e, emailItem)
-                                      }
-                                      title="Unsend email"
-                                      aria-label="Unsend email"
-                                      className="flex h-7 w-7 items-center justify-center rounded-lg border border-amber-200 bg-amber-50/80 text-amber-700 transition-colors hover:bg-amber-100 hover:text-amber-900"
-                                    >
-                                      <Undo2 className="h-3.5 w-3.5" />
-                                    </button>
-                                  </div>
-                                )}
+                                  {isSentCopy && (
+                                    emailItem.isRead ? (
+                                      <span
+                                        title={
+                                          emailItem.readAt
+                                            ? `Seen on ${formatFullTimestamp(emailItem.readAt)}`
+                                            : 'Seen by recipient'
+                                        }
+                                        className="inline-flex items-center rounded-md border border-blue-200 dark:border-blue-500/30 bg-blue-50 dark:bg-blue-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-blue-700 dark:text-blue-300 whitespace-nowrap"
+                                      >
+                                        Seen ✓✓
+                                      </span>
+                                    ) : (
+                                      <span className="inline-flex items-center rounded-md border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                                        Delivered ✓
+                                      </span>
+                                    )
+                                  )}
+
+                                  {emailItem.folder === 'trash' ? (
+                                    <div className="flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        disabled={restoringId === emailItem.id}
+                                        onClick={(e) =>
+                                          void handleRestoreFromTrash(
+                                            e,
+                                            emailItem
+                                          )
+                                        }
+                                        title="Restore message"
+                                        aria-label="Restore message"
+                                        className="inline-flex h-7 items-center gap-1 rounded-lg border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/90 dark:bg-emerald-500/15 px-2 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 transition-colors hover:bg-emerald-100 dark:hover:bg-emerald-500/25 disabled:opacity-50"
+                                      >
+                                        {restoringId === emailItem.id ? (
+                                          <Loader2 className="h-3 w-3 animate-spin" />
+                                        ) : (
+                                          <RotateCcw className="h-3 w-3" />
+                                        )}
+                                        <span>Restore</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={deletingId === emailItem.id}
+                                        onClick={(e) =>
+                                          void handleDeleteForever(
+                                            e,
+                                            emailItem.id
+                                          )
+                                        }
+                                        title="Delete permanently"
+                                        aria-label="Delete permanently"
+                                        className="inline-flex h-7 items-center gap-1 rounded-lg border border-red-200 dark:border-red-500/30 bg-red-50/90 dark:bg-red-500/15 px-2 text-[11px] font-semibold text-red-700 dark:text-red-300 transition-colors hover:bg-red-100 dark:hover:bg-red-500/25 disabled:opacity-50"
+                                      >
+                                        {deletingId === emailItem.id ? (
+                                          <Loader2 className="h-3 w-3 animate-spin" />
+                                        ) : (
+                                          <Trash2 className="h-3 w-3" />
+                                        )}
+                                        <span>Delete</span>
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <div className="flex items-center gap-1">
+                                      {canManageSent && (
+                                        <>
+                                          <button
+                                            type="button"
+                                            onClick={(e) =>
+                                              handleStartEditEmail(e, emailItem)
+                                            }
+                                            title="Edit sent email"
+                                            aria-label="Edit sent email"
+                                            className="flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-500 dark:text-slate-400 transition-colors hover:border-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white"
+                                          >
+                                            <Pencil className="h-3.5 w-3.5" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={(e) =>
+                                              handleRequestUnsend(e, emailItem)
+                                            }
+                                            title="Unsend email"
+                                            aria-label="Unsend email"
+                                            className="flex h-7 w-7 items-center justify-center rounded-lg border border-amber-200 dark:border-amber-500/30 bg-amber-50/80 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 transition-colors hover:bg-amber-100 dark:hover:bg-amber-500/25 hover:text-amber-900"
+                                          >
+                                            <Undo2 className="h-3.5 w-3.5" />
+                                          </button>
+                                        </>
+                                      )}
+                                      <button
+                                        type="button"
+                                        disabled={deletingId === emailItem.id}
+                                        onClick={(e) =>
+                                          void handleMoveToTrash(e, emailItem)
+                                        }
+                                        title="Move to Trash"
+                                        aria-label="Move to Trash"
+                                        className="flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-400 dark:text-slate-500 opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100 transition-all hover:border-red-200 dark:hover:border-red-500/30 hover:bg-red-50 dark:hover:bg-red-500/15 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-50"
+                                      >
+                                        <Trash2 className="h-3.5 w-3.5" />
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
 
                                 <span
                                   className={`font-mono text-xs tabular-nums whitespace-nowrap ${
+                                    desktopSplitView ? 'lg:hidden' : ''
+                                  } ${
                                     isUnread
-                                      ? 'font-semibold text-blue-700'
-                                      : 'text-slate-500'
+                                      ? 'font-semibold text-blue-700 dark:text-blue-400'
+                                      : 'text-slate-500 dark:text-slate-400'
                                   }`}
                                 >
                                   {formatEmailTimestamp(emailItem.createdAt)}
@@ -3855,7 +5022,7 @@ export function MailboxHome({
                     })}
                   </ul>
                 )}
-              </div>
+              </section>
             )}
           </div>
         </main>
@@ -3864,10 +5031,12 @@ export function MailboxHome({
       <ComposeModal
         isOpen={composeOpen}
         currentUser={firebaseUser}
+        primaryDakBoxEmail={emailAddress}
         senderDisplayName={effectiveDisplayName}
         aliases={userAliases}
         onClose={() => setComposeOpen(false)}
         onEmailSent={handleEmailSent}
+        onDraftChange={setHasComposeDraft}
       />
 
       {/* Mobile Floating Compose Button (FAB) */}
@@ -3885,21 +5054,21 @@ export function MailboxHome({
       {/* Burner / Anonymous Aliases (🎭) Modal */}
       {aliasesModalOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/45 p-0 sm:p-6 backdrop-blur-[2px] animate-dakbox-fade"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/45 dark:bg-slate-950/75 p-0 sm:p-6 backdrop-blur-[2px] animate-dakbox-fade"
           role="dialog"
           aria-modal="true"
           aria-labelledby="aliases-modal-title"
         >
-          <div className="relative flex w-full max-w-lg flex-col rounded-t-2xl sm:rounded-2xl border border-slate-200 bg-white shadow-xl max-h-[92dvh] overflow-hidden animate-dakbox-modal">
-            <div className="flex items-center justify-between gap-4 border-b border-slate-200 px-4 sm:px-6 py-4">
+          <div className="relative flex w-full max-w-lg flex-col rounded-t-2xl sm:rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl max-h-[92dvh] overflow-hidden animate-dakbox-modal">
+            <div className="flex items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6 py-4">
               <div>
                 <h2
                   id="aliases-modal-title"
-                  className="font-display text-base font-semibold text-slate-900"
+                  className="font-display text-base font-semibold text-slate-900 dark:text-slate-100"
                 >
                   Burner &amp; Anonymous Aliases 🎭
                 </h2>
-                <p className="mt-0.5 text-xs text-slate-500">
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                   Receive and send mail anonymously without revealing your primary @dakbox.com address.
                 </p>
               </div>
@@ -3908,7 +5077,7 @@ export function MailboxHome({
                 disabled={savingAlias || Boolean(burningAlias)}
                 onClick={() => setAliasesModalOpen(false)}
                 aria-label="Close aliases modal"
-                className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
+                className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 transition-colors hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white disabled:opacity-50"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -3918,9 +5087,9 @@ export function MailboxHome({
               {aliasError && (
                 <div
                   role="alert"
-                  className="flex items-start gap-2.5 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800"
+                  className="flex items-start gap-2.5 rounded-xl border border-red-200 dark:border-red-500/30 bg-red-50 dark:bg-red-500/10 px-4 py-3 text-xs text-red-800 dark:text-red-300"
                 >
-                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
                   <span>{aliasError}</span>
                 </div>
               )}
@@ -3929,7 +5098,7 @@ export function MailboxHome({
                 <div className="flex items-center justify-between gap-2">
                   <label
                     htmlFor="burner-alias-prefix"
-                    className="block text-xs font-medium text-slate-700"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300"
                   >
                     Create Alias Address
                   </label>
@@ -3937,14 +5106,14 @@ export function MailboxHome({
                     type="button"
                     disabled={savingAlias || userProfileLoading}
                     onClick={handleGenerateRandomAlias}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-violet-200 bg-violet-50 px-2.5 py-1 text-xs font-semibold text-violet-800 transition-colors hover:bg-violet-100 disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-violet-200 dark:border-violet-500/30 bg-violet-50 dark:bg-violet-500/15 px-2.5 py-1 text-xs font-semibold text-violet-800 dark:text-violet-200 transition-colors hover:bg-violet-100 dark:hover:bg-violet-500/25 disabled:opacity-50"
                   >
                     <RefreshCw className="h-3.5 w-3.5" />
                     <span>Generate Random Alias</span>
                   </button>
                 </div>
 
-                <div className="flex items-stretch rounded-xl border border-slate-300 bg-white focus-within:border-blue-600 focus-within:ring-2 focus-within:ring-blue-600/15 overflow-hidden">
+                <div className="flex items-stretch rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 focus-within:border-blue-600 focus-within:ring-2 focus-within:ring-blue-600/15 overflow-hidden">
                   <input
                     id="burner-alias-prefix"
                     type="text"
@@ -3958,9 +5127,9 @@ export function MailboxHome({
                       if (aliasError) setAliasError(null);
                     }}
                     placeholder="ghost_4821 or custom-prefix"
-                    className="min-w-0 flex-1 min-h-[42px] px-3.5 py-2 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none disabled:bg-slate-50"
+                    className="min-w-0 flex-1 min-h-[42px] bg-transparent px-3.5 py-2 font-mono text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none disabled:bg-slate-50 dark:disabled:bg-slate-900"
                   />
-                  <span className="flex items-center border-l border-slate-200 bg-slate-50 px-3 font-mono text-xs font-medium text-slate-600 whitespace-nowrap shrink-0">
+                  <span className="flex items-center border-l border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 px-3 font-mono text-xs font-medium text-slate-600 dark:text-slate-400 whitespace-nowrap shrink-0">
                     {DAKBOX_DOMAIN}
                   </span>
                 </div>
@@ -3986,24 +5155,24 @@ export function MailboxHome({
                 </div>
               </form>
 
-              <div className="border-t border-slate-200 pt-4 space-y-3">
+              <div className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-3">
                 <div className="flex items-center justify-between">
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                     Active Burner Aliases ({userAliases.length})
                   </h3>
                 </div>
 
                 {userProfileLoading ? (
-                  <div className="flex items-center gap-2 py-4 text-xs text-slate-500">
-                    <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
+                  <div className="flex items-center gap-2 py-4 text-xs text-slate-500 dark:text-slate-400">
+                    <Loader2 className="h-4 w-4 animate-spin text-blue-600 dark:text-blue-400" />
                     <span>Loading your aliases...</span>
                   </div>
                 ) : userAliases.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-4 py-6 text-center">
-                    <p className="text-sm font-medium text-slate-700">
+                  <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950/60 px-4 py-6 text-center">
+                    <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
                       No burner aliases yet
                     </p>
-                    <p className="mt-1 text-xs text-slate-500">
+                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                       Click &ldquo;Generate Random Alias&rdquo; above or type a custom prefix to create one.
                     </p>
                   </div>
@@ -4012,13 +5181,13 @@ export function MailboxHome({
                     {userAliases.map((aliasEmail) => (
                       <li
                         key={aliasEmail}
-                        className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5"
+                        className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 px-3.5 py-2.5"
                       >
                         <div className="min-w-0">
-                          <p className="truncate font-mono text-xs font-semibold text-slate-900">
+                          <p className="truncate font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
                             {aliasEmail}
                           </p>
-                          <p className="text-[11px] text-slate-500">
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
                             Anonymous Alias · Routes to your Inbox
                           </p>
                         </div>
@@ -4029,12 +5198,14 @@ export function MailboxHome({
                             onClick={() => void handleCopyAlias(aliasEmail)}
                             title="Copy alias address"
                             aria-label={`Copy ${aliasEmail}`}
-                            className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100"
+                            className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-100 dark:hover:bg-slate-700"
                           >
                             {copiedAlias === aliasEmail ? (
                               <>
-                                <Check className="h-3.5 w-3.5 text-emerald-600" />
-                                <span className="text-emerald-700">Copied</span>
+                                <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                                <span className="text-emerald-700 dark:text-emerald-300">
+                                  Copied
+                                </span>
                               </>
                             ) : (
                               <>
@@ -4048,7 +5219,7 @@ export function MailboxHome({
                             type="button"
                             disabled={burningAlias === aliasEmail}
                             onClick={() => void handleBurnAlias(aliasEmail)}
-                            className="inline-flex h-8 items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 text-xs font-semibold text-red-700 transition-colors hover:bg-red-100 disabled:opacity-60"
+                            className="inline-flex h-8 items-center gap-1 rounded-lg border border-red-200 dark:border-red-500/30 bg-red-50 dark:bg-red-500/15 px-2.5 text-xs font-semibold text-red-700 dark:text-red-300 transition-colors hover:bg-red-100 dark:hover:bg-red-500/25 disabled:opacity-60"
                           >
                             {burningAlias === aliasEmail ? (
                               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -4071,15 +5242,15 @@ export function MailboxHome({
       {/* Secret Vault PIN Create / Unlock Modal */}
       {vaultModalMode && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-[2px] animate-dakbox-fade"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 dark:bg-slate-950/75 p-4 backdrop-blur-[2px] animate-dakbox-fade"
           role="dialog"
           aria-modal="true"
           aria-labelledby="vault-pin-modal-title"
         >
-          <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-6 shadow-xl space-y-4 animate-dakbox-modal">
+          <div className="w-full max-w-sm rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xl space-y-4 animate-dakbox-modal">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-start gap-3">
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
                   {vaultModalMode === 'create' ? (
                     <ShieldCheck className="h-5 w-5" />
                   ) : (
@@ -4089,13 +5260,13 @@ export function MailboxHome({
                 <div>
                   <h2
                     id="vault-pin-modal-title"
-                    className="font-display text-base font-semibold text-slate-900"
+                    className="font-display text-base font-semibold text-slate-900 dark:text-slate-100"
                   >
                     {vaultModalMode === 'create'
                       ? 'Create Secret Vault PIN 🔐'
                       : 'Unlock Secret Vault 🔐'}
                   </h2>
-                  <p className="mt-1 text-xs leading-relaxed text-slate-500">
+                  <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
                     {vaultModalMode === 'create'
                       ? 'Set a 4-digit PIN (stored hashed with SHA-256) to protect your Secret Vault.'
                       : 'Enter your 4-digit PIN to view hidden Vault messages.'}
@@ -4111,7 +5282,7 @@ export function MailboxHome({
                   setVaultPinError(null);
                 }}
                 aria-label="Close vault PIN dialog"
-                className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 dark:text-slate-500 transition-colors hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-700 dark:hover:text-slate-200"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -4121,9 +5292,9 @@ export function MailboxHome({
               {vaultModalMode === 'unlock' && isVaultLockedOut && (
                 <div
                   role="alert"
-                  className="flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs font-medium text-amber-950"
+                  className="flex items-start gap-2 rounded-xl border border-amber-300 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/15 px-3.5 py-2.5 text-xs font-medium text-amber-950 dark:text-amber-200"
                 >
-                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
                   <span>
                     Too many wrong PIN attempts. Try again in{' '}
                     <span className="font-mono font-bold tabular-nums">
@@ -4137,9 +5308,9 @@ export function MailboxHome({
               {vaultPinError && !(vaultModalMode === 'unlock' && isVaultLockedOut) && (
                 <div
                   role="alert"
-                  className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800"
+                  className="flex items-start gap-2 rounded-xl border border-red-200 dark:border-red-500/30 bg-red-50 dark:bg-red-500/10 px-3.5 py-2.5 text-xs text-red-800 dark:text-red-300"
                 >
-                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
                   <span>{vaultPinError}</span>
                 </div>
               )}
@@ -4147,7 +5318,7 @@ export function MailboxHome({
               <div>
                 <label
                   htmlFor="vault-pin-input"
-                  className="block text-xs font-medium text-slate-700"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300"
                 >
                   {vaultModalMode === 'create' ? 'New 4-Digit PIN' : '4-Digit PIN'}
                 </label>
@@ -4169,7 +5340,7 @@ export function MailboxHome({
                     if (vaultPinError) setVaultPinError(null);
                   }}
                   placeholder="••••"
-                  className="mt-1.5 block w-full min-h-[44px] rounded-xl border border-slate-300 px-4 py-2 text-center font-mono text-lg tracking-[0.5em] text-slate-900 placeholder:tracking-normal placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/15 disabled:bg-slate-100"
+                  className="mt-1.5 block w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-4 py-2 text-center font-mono text-lg tracking-[0.5em] text-slate-900 dark:text-slate-100 placeholder:tracking-normal placeholder:text-slate-400 dark:placeholder:text-slate-600 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/15 disabled:bg-slate-100 dark:disabled:bg-slate-800"
                 />
               </div>
 
@@ -4177,7 +5348,7 @@ export function MailboxHome({
                 <div>
                   <label
                     htmlFor="vault-pin-confirm"
-                    className="block text-xs font-medium text-slate-700"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300"
                   >
                     Confirm 4-Digit PIN
                   </label>
@@ -4195,7 +5366,7 @@ export function MailboxHome({
                       if (vaultPinError) setVaultPinError(null);
                     }}
                     placeholder="••••"
-                    className="mt-1.5 block w-full min-h-[44px] rounded-xl border border-slate-300 px-4 py-2 text-center font-mono text-lg tracking-[0.5em] text-slate-900 placeholder:tracking-normal placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/15"
+                    className="mt-1.5 block w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-4 py-2 text-center font-mono text-lg tracking-[0.5em] text-slate-900 dark:text-slate-100 placeholder:tracking-normal placeholder:text-slate-400 dark:placeholder:text-slate-600 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/15"
                   />
                 </div>
               )}
@@ -4208,7 +5379,7 @@ export function MailboxHome({
                     setVaultModalMode(null);
                     setVaultPinError(null);
                   }}
-                  className="min-h-[40px] rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100"
+                  className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-100 dark:hover:bg-slate-700"
                 >
                   Cancel
                 </button>
@@ -4246,21 +5417,21 @@ export function MailboxHome({
       {/* Edit Sent Email Modal */}
       {editingEmail && (
         <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/45 p-0 sm:p-6 backdrop-blur-[2px] animate-dakbox-fade"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/45 dark:bg-slate-950/75 p-0 sm:p-6 backdrop-blur-[2px] animate-dakbox-fade"
           role="dialog"
           aria-modal="true"
           aria-labelledby="edit-email-modal-title"
         >
-          <div className="relative flex w-full max-w-2xl flex-col rounded-t-2xl sm:rounded-2xl border border-slate-200 bg-white shadow-xl max-h-[92dvh] animate-dakbox-modal">
-            <div className="flex items-center justify-between gap-4 border-b border-slate-200 px-4 sm:px-6 py-4">
+          <div className="relative flex w-full max-w-2xl flex-col rounded-t-2xl sm:rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl max-h-[92dvh] animate-dakbox-modal">
+            <div className="flex items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6 py-4">
               <div>
                 <h2
                   id="edit-email-modal-title"
-                  className="font-display text-base font-semibold text-slate-900"
+                  className="font-display text-base font-semibold text-slate-900 dark:text-slate-100"
                 >
                   Edit Sent Email
                 </h2>
-                <p className="mt-0.5 text-xs text-slate-500">
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                   Changes update both your Sent copy and the recipient&apos;s Inbox copy.
                 </p>
               </div>
@@ -4272,7 +5443,7 @@ export function MailboxHome({
                   setShowEditEmojiPicker(false);
                 }}
                 aria-label="Close edit dialog"
-                className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
+                className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 transition-colors hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white disabled:opacity-50"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -4287,9 +5458,9 @@ export function MailboxHome({
                 {editError && (
                   <div
                     role="alert"
-                    className="flex items-start gap-2.5 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
+                    className="flex items-start gap-2.5 rounded-xl border border-red-200 dark:border-red-500/30 bg-red-50 dark:bg-red-500/10 px-4 py-3 text-sm text-red-800 dark:text-red-300"
                   >
-                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
                     <span>{editError}</span>
                   </div>
                 )}
@@ -4297,7 +5468,7 @@ export function MailboxHome({
                 <div>
                   <label
                     htmlFor="edit-email-subject"
-                    className="block text-xs font-medium text-slate-600"
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400"
                   >
                     Subject
                   </label>
@@ -4312,7 +5483,7 @@ export function MailboxHome({
                       if (editError) setEditError(null);
                     }}
                     placeholder="Write a subject..."
-                    className="mt-1.5 block w-full min-h-[42px] rounded-xl border border-slate-300 px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50"
+                    className="mt-1.5 block w-full min-h-[42px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50 dark:disabled:bg-slate-900"
                   />
                 </div>
 
@@ -4320,11 +5491,11 @@ export function MailboxHome({
                   <div className="flex items-center justify-between">
                     <label
                       htmlFor="edit-email-body"
-                      className="block text-xs font-medium text-slate-600"
+                      className="block text-xs font-medium text-slate-600 dark:text-slate-400"
                     >
                       Message
                     </label>
-                    <span className="font-mono text-xs tabular-nums text-slate-400">
+                    <span className="font-mono text-xs tabular-nums text-slate-400 dark:text-slate-500">
                       {editBody.length.toLocaleString()} /{' '}
                       {BODY_MAX_LENGTH.toLocaleString()}
                     </span>
@@ -4346,7 +5517,7 @@ export function MailboxHome({
                     onKeyUp={syncEditCursorPosition}
                     onSelect={syncEditCursorPosition}
                     onBlur={syncEditCursorPosition}
-                    className="mt-1.5 block w-full resize-y min-h-[180px] rounded-xl border border-slate-300 px-3.5 py-3 text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50"
+                    className="mt-1.5 block w-full resize-y min-h-[180px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-3 text-sm leading-relaxed text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50 dark:disabled:bg-slate-900"
                   />
                 </div>
               </div>
@@ -4354,9 +5525,10 @@ export function MailboxHome({
               {showEditEmojiPicker && (
                 <div
                   ref={editPickerRef}
-                  className="absolute bottom-[74px] inset-x-3 sm:inset-x-auto sm:left-6 z-30 sm:w-[340px] rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden animate-dakbox-slide-up"
+                  className="absolute bottom-[74px] inset-x-3 sm:inset-x-auto sm:left-6 z-30 sm:w-[340px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl overflow-hidden animate-dakbox-slide-up"
                 >
                   <EmojiPicker
+                    theme={isDark ? Theme.DARK : Theme.LIGHT}
                     onEmojiClick={handleEditEmojiClick}
                     width="100%"
                     height={280}
@@ -4365,7 +5537,7 @@ export function MailboxHome({
                 </div>
               )}
 
-              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-4 sm:px-6 py-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-4 sm:px-6 py-3.5">
                 <button
                   ref={editEmojiBtnRef}
                   type="button"
@@ -4375,8 +5547,8 @@ export function MailboxHome({
                   aria-expanded={showEditEmojiPicker}
                   className={`min-h-[40px] inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
                     showEditEmojiPicker
-                      ? 'border-blue-200 bg-blue-50 text-blue-700'
-                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+                      ? 'border-blue-200 dark:border-blue-500/40 bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300'
+                      : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white'
                   } disabled:opacity-50`}
                 >
                   <Smile className="h-4 w-4 text-orange-500" />
@@ -4391,7 +5563,7 @@ export function MailboxHome({
                       setEditingEmail(null);
                       setShowEditEmojiPicker(false);
                     }}
-                    className="min-h-[40px] rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50"
+                    className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50"
                   >
                     Cancel
                   </button>
@@ -4422,30 +5594,30 @@ export function MailboxHome({
       {/* Unsend Confirmation Modal */}
       {unsendTarget && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-[2px] animate-dakbox-fade"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 dark:bg-slate-950/75 p-4 backdrop-blur-[2px] animate-dakbox-fade"
           role="dialog"
           aria-modal="true"
           aria-labelledby="unsend-modal-title"
         >
-          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl space-y-4 animate-dakbox-modal">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xl space-y-4 animate-dakbox-modal">
             <div className="flex items-start gap-3.5">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-50 text-amber-700">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300">
                 <Undo2 className="h-5 w-5" />
               </div>
               <div className="min-w-0">
                 <h2
                   id="unsend-modal-title"
-                  className="font-display text-base font-semibold text-slate-900"
+                  className="font-display text-base font-semibold text-slate-900 dark:text-slate-100"
                 >
                   Unsend this email?
                 </h2>
-                <p className="mt-1.5 text-sm leading-relaxed text-slate-600">
+                <p className="mt-1.5 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
                   This will permanently remove{' '}
-                  <span className="font-medium text-slate-900">
+                  <span className="font-medium text-slate-900 dark:text-slate-100">
                     &ldquo;{unsendTarget.subject || '(No subject)'}&rdquo;
                   </span>{' '}
                   from both your Sent folder and{' '}
-                  <span className="font-mono text-xs text-slate-700">
+                  <span className="font-mono text-xs text-slate-700 dark:text-slate-300">
                     {unsendTarget.recipientEmail}
                   </span>
                   &apos;s Inbox.
@@ -4458,7 +5630,7 @@ export function MailboxHome({
                 type="button"
                 disabled={unsendingId === unsendTarget.id}
                 onClick={() => setUnsendTarget(null)}
-                className="min-h-[40px] rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50"
+                className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50"
               >
                 Cancel
               </button>
@@ -4485,6 +5657,68 @@ export function MailboxHome({
         </div>
       )}
 
+      {/* Empty Trash Confirmation Modal */}
+      {confirmEmptyTrashOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 dark:bg-slate-950/75 p-4 backdrop-blur-[2px] animate-dakbox-fade"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="empty-trash-modal-title"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xl space-y-4 animate-dakbox-modal">
+            <div className="flex items-start gap-3.5">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-red-50 dark:bg-red-500/15 text-red-700 dark:text-red-300">
+                <Trash2 className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <h2
+                  id="empty-trash-modal-title"
+                  className="font-display text-base font-semibold text-slate-900 dark:text-slate-100"
+                >
+                  Empty Trash?
+                </h2>
+                <p className="mt-1.5 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
+                  Permanently delete{' '}
+                  <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                    {trashEmailCount}
+                  </span>{' '}
+                  {trashEmailCount === 1 ? 'message' : 'messages'} in Trash? This action cannot be undone.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                disabled={emptyingTrash}
+                onClick={() => setConfirmEmptyTrashOpen(false)}
+                className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={emptyingTrash}
+                onClick={() => void handleEmptyTrash()}
+                className="min-h-[40px] inline-flex items-center justify-center gap-2 rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-70"
+              >
+                {emptyingTrash ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>Emptying...</span>
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="h-4 w-4" />
+                    <span>Empty Trash</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <AccountSecurityModal
         isOpen={securityModalOpen}
         firebaseUser={firebaseUser}
@@ -4492,6 +5726,21 @@ export function MailboxHome({
         effectiveDisplayName={effectiveDisplayName}
         userProfile={userProfile}
         userProfileLoading={userProfileLoading}
+        onDisplayNameUpdated={(newName) => {
+          if (directoryProfile) {
+            onProfileUpdated({
+              ...directoryProfile,
+              displayName: newName,
+            });
+          } else {
+            onProfileUpdated({
+              uid: firebaseUser.uid,
+              email: emailAddress,
+              displayName: newName,
+              createdAt: null,
+            });
+          }
+        }}
         onClose={() => setSecurityModalOpen(false)}
         onNotify={(msg) => setToastMessage(msg)}
         onFatalError={(err) => setFatalError(err)}
@@ -4501,17 +5750,17 @@ export function MailboxHome({
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-24 right-4 left-4 sm:left-auto sm:right-5 md:bottom-5 z-50 flex items-center justify-between sm:justify-start gap-3 rounded-xl border border-emerald-200 bg-white px-4 py-3 text-sm font-medium text-slate-900 shadow-lg animate-dakbox-slide-up"
+          className="fixed bottom-24 right-4 left-4 sm:left-auto sm:right-5 md:bottom-5 z-50 flex items-center justify-between sm:justify-start gap-3 rounded-xl border border-emerald-200 dark:border-emerald-500/30 bg-white dark:bg-slate-900 px-4 py-3 text-sm font-medium text-slate-900 dark:text-slate-100 shadow-lg animate-dakbox-slide-up"
         >
           <span className="flex items-center gap-2.5 min-w-0">
-            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
             <span className="truncate">{toastMessage}</span>
           </span>
           <button
             type="button"
             onClick={() => setToastMessage(null)}
             aria-label="Dismiss notification"
-            className="ml-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
+            className="ml-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-slate-400 dark:text-slate-500 transition-colors hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-700 dark:hover:text-slate-200"
           >
             <X className="h-3.5 w-3.5" />
           </button>

@@ -18,7 +18,9 @@ import {
 import {
   buildDakBoxEmail,
   DAKBOX_DOMAIN,
+  isReservedDakBoxEmail,
   normalizeUsernameInput,
+  SYSTEM_VERIFY_EMAIL,
   UserDirectoryEntry,
   validateUsername,
 } from '../utils/dakboxAuth';
@@ -42,10 +44,12 @@ export interface SentEmailPayload {
 interface ComposeModalProps {
   isOpen: boolean;
   currentUser: FirebaseUser;
+  primaryDakBoxEmail: string;
   senderDisplayName: string;
   aliases?: string[];
   onClose: () => void;
   onEmailSent: (payload: SentEmailPayload) => void;
+  onDraftChange?: (hasDraft: boolean) => void;
 }
 
 interface ComposeDraft {
@@ -96,6 +100,14 @@ function readStoredDraft(uid: string): ComposeDraft | null {
   }
 }
 
+export function hasStoredComposeDraft(uid: string): boolean {
+  const draft = readStoredDraft(uid);
+  if (!draft) return false;
+  return Boolean(
+    draft.recipientInput.trim() || draft.subject.trim() || draft.body.trim()
+  );
+}
+
 function removeStoredDraft(uid: string): void {
   if (typeof window === 'undefined' || !uid) return;
   try {
@@ -108,13 +120,22 @@ function removeStoredDraft(uid: string): void {
 export function ComposeModal({
   isOpen,
   currentUser,
+  primaryDakBoxEmail,
   senderDisplayName,
   aliases = [],
   onClose,
   onEmailSent,
+  onDraftChange,
 }: ComposeModalProps) {
   const { isDark } = useDakBoxTheme();
-  const primaryEmail = (currentUser.email || '').toLowerCase().trim();
+  const primaryEmail = (
+    primaryDakBoxEmail ||
+    currentUser.email ||
+    ''
+  )
+    .toLowerCase()
+    .trim();
+  const safeAliases = aliases.filter((alias) => !isReservedDakBoxEmail(alias));
   const [fromEmail, setFromEmail] = useState(primaryEmail);
   const [recipientInput, setRecipientInput] = useState('');
   const [subject, setSubject] = useState('');
@@ -127,6 +148,7 @@ export function ComposeModal({
   const [fatalError, setFatalError] = useState<Error | null>(null);
 
   const hydratedUidRef = useRef<string | null>(null);
+  const recipientInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const selectionRef = useRef<{ start: number; end: number }>({
     start: 0,
@@ -149,17 +171,25 @@ export function ComposeModal({
       setSubject(saved.subject);
       setBody(saved.body);
       setDestructDurationSeconds(saved.destructDurationSeconds);
+      onDraftChange?.(
+        Boolean(
+          saved.recipientInput.trim() ||
+            saved.subject.trim() ||
+            saved.body.trim()
+        )
+      );
     } else {
       setFromEmail(primaryEmail);
       setRecipientInput('');
       setSubject('');
       setBody('');
       setDestructDurationSeconds(null);
+      onDraftChange?.(false);
     }
     setError(null);
     setShowEmojiPicker(false);
     hydratedUidRef.current = currentUser.uid;
-  }, [currentUser.uid, primaryEmail]);
+  }, [currentUser.uid, primaryEmail, onDraftChange]);
 
   // Auto-save unsent draft to localStorage
   useEffect(() => {
@@ -169,6 +199,7 @@ export function ComposeModal({
     );
     if (!hasContent) {
       removeStoredDraft(currentUser.uid);
+      onDraftChange?.(false);
       return;
     }
     try {
@@ -184,6 +215,7 @@ export function ComposeModal({
         getDraftStorageKey(currentUser.uid),
         JSON.stringify(payload)
       );
+      onDraftChange?.(true);
     } catch {
       // Ignore storage quota / privacy mode errors
     }
@@ -194,7 +226,22 @@ export function ComposeModal({
     subject,
     body,
     destructDurationSeconds,
+    onDraftChange,
   ]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const id = window.requestAnimationFrame(() => {
+      if (!recipientInput.trim()) {
+        recipientInputRef.current?.focus();
+      } else {
+        textareaRef.current?.focus();
+      }
+    });
+    return () => window.cancelAnimationFrame(id);
+    // Focus only when opening
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -235,10 +282,10 @@ export function ComposeModal({
 
   useEffect(() => {
     if (!isOpen) return;
-    if (fromEmail !== primaryEmail && !aliases.includes(fromEmail)) {
+    if (fromEmail !== primaryEmail && !safeAliases.includes(fromEmail)) {
       setFromEmail(primaryEmail);
     }
-  }, [isOpen, fromEmail, primaryEmail, aliases]);
+  }, [isOpen, fromEmail, primaryEmail, safeAliases]);
 
   if (!isOpen) return null;
 
@@ -304,6 +351,7 @@ export function ComposeModal({
     setFromEmail(primaryEmail);
     setDestructDurationSeconds(null);
     removeStoredDraft(currentUser.uid);
+    onDraftChange?.(false);
     onClose();
   };
 
@@ -381,9 +429,16 @@ export function ComposeModal({
     }
 
     const chosenFrom =
-      fromEmail && (fromEmail === primaryEmail || aliases.includes(fromEmail))
+      fromEmail &&
+      !isReservedDakBoxEmail(fromEmail) &&
+      (fromEmail === primaryEmail || safeAliases.includes(fromEmail))
         ? fromEmail
         : primaryEmail;
+    if (chosenFrom === SYSTEM_VERIFY_EMAIL || isReservedDakBoxEmail(chosenFrom)) {
+      setError('System verification addresses cannot be used to send messages.');
+      setSending(false);
+      return;
+    }
     const isUsingAlias = chosenFrom !== primaryEmail;
     const senderEmail = chosenFrom;
     const effectiveSenderName = isUsingAlias
@@ -472,6 +527,7 @@ export function ComposeModal({
     });
 
     removeStoredDraft(currentUser.uid);
+    onDraftChange?.(false);
     setRecipientInput('');
     setSubject('');
     setBody('');
@@ -563,7 +619,7 @@ export function ComposeModal({
                   >
                     {(senderDisplayName || currentUser.displayName || primaryEmail).trim()} &lt;{primaryEmail}&gt;
                   </option>
-                  {aliases.map((aliasEmail) => (
+                  {safeAliases.map((aliasEmail) => (
                     <option
                       key={aliasEmail}
                       value={aliasEmail}
@@ -586,6 +642,7 @@ export function ComposeModal({
               </label>
               <div className="mt-1.5 flex items-stretch rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 focus-within:border-blue-600 focus-within:ring-2 focus-within:ring-blue-600/15 overflow-hidden">
                 <input
+                  ref={recipientInputRef}
                   id="compose-to"
                   type="text"
                   autoCapitalize="none"
