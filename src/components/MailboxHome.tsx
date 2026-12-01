@@ -54,6 +54,7 @@ import {
   MailCheck,
   Menu,
   Moon,
+  Paperclip,
   Pencil,
   Plus,
   RefreshCw,
@@ -75,8 +76,10 @@ import {
   DakBoxEmail,
   DESTRUCT_TIMER_OPTIONS,
   DestructDurationSeconds,
+  EmailAttachment,
   EmailEditHistoryEntry,
   EmailOriginalSnapshot,
+  EmailSnapshotAttachment,
   MailboxNavFolder,
 } from '../types/email';
 import {
@@ -124,6 +127,18 @@ import {
   showNewEmailBrowserNotification,
   unlockAudioContext,
 } from '../utils/soundAlerts';
+import {
+  isSupportedImageFile,
+  MAX_ATTACHMENTS_PER_EMAIL,
+  PendingAttachment,
+  processAndUploadAttachment,
+} from '../utils/attachments';
+import {
+  AttachFileButton,
+  AttachmentChipsList,
+  EmailAttachmentsSection,
+  ImageLightboxModal,
+} from './AttachmentCards';
 
 interface MailboxHomeProps {
   firebaseUser: FirebaseUser;
@@ -226,6 +241,54 @@ function normalizeReactions(raw: unknown): Record<string, string[]> {
   return result;
 }
 
+function normalizeSnapshotAttachments(
+  raw: unknown
+): EmailSnapshotAttachment[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const cleaned = raw
+    .filter(
+      (item): item is Record<string, unknown> =>
+        Boolean(item) && typeof item === 'object' && !Array.isArray(item)
+    )
+    .filter(
+      (item) => typeof item.name === 'string' && typeof item.url === 'string'
+    )
+    .map((item) => ({
+      name: item.name as string,
+      url: item.url as string,
+    }));
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function normalizeAttachments(raw: unknown): EmailAttachment[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const cleaned = raw
+    .filter(
+      (item): item is Record<string, unknown> =>
+        Boolean(item) && typeof item === 'object' && !Array.isArray(item)
+    )
+    .filter(
+      (item) =>
+        typeof item.name === 'string' &&
+        typeof item.url === 'string' &&
+        typeof item.publicId === 'string' &&
+        typeof item.resourceType === 'string' &&
+        typeof item.size === 'number' &&
+        typeof item.format === 'string' &&
+        typeof item.isImage === 'boolean'
+    )
+    .map((item) => ({
+      name: item.name as string,
+      url: item.url as string,
+      publicId: item.publicId as string,
+      resourceType: item.resourceType as string,
+      size: item.size as number,
+      format: item.format as string,
+      isImage: item.isImage as boolean,
+    }));
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
 function normalizeOriginalSnapshot(
   raw: unknown
 ): EmailOriginalSnapshot | null {
@@ -238,10 +301,12 @@ function normalizeOriginalSnapshot(
   ) {
     return null;
   }
+  const snapshotAttachments = normalizeSnapshotAttachments(obj.attachments);
   return {
     subject: obj.subject,
     body: obj.body,
     sentAt: obj.sentAt,
+    ...(snapshotAttachments ? { attachments: snapshotAttachments } : {}),
   };
 }
 
@@ -411,11 +476,15 @@ export function MailboxHome({
   const [replyFromEmail, setReplyFromEmail] = useState('');
   const [replyDestructDurationSeconds, setReplyDestructDurationSeconds] =
     useState<DestructDurationSeconds | null>(null);
+  const [replyAttachments, setReplyAttachments] = useState<PendingAttachment[]>([]);
   const [replySending, setReplySending] = useState(false);
   const [replyError, setReplyError] = useState<string | null>(null);
   const [showReplyQuotedPreview, setShowReplyQuotedPreview] = useState(false);
   const [showDetailQuotedText, setShowDetailQuotedText] = useState(false);
   const [showReplyEmojiPicker, setShowReplyEmojiPicker] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<EmailAttachment | null>(
+    null
+  );
 
   // Self-destruct live clock and tracking refs
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -655,6 +724,14 @@ export function MailboxHome({
     setReplyBody('');
     setReplyFromEmail('');
     setReplyDestructDurationSeconds(null);
+    setReplyAttachments((prev) => {
+      prev.forEach((item) => {
+        if (item.previewUrl && item.previewUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(item.previewUrl);
+        }
+      });
+      return [];
+    });
     setReplyError(null);
     setShowReplyQuotedPreview(false);
     setShowDetailQuotedText(false);
@@ -662,6 +739,7 @@ export function MailboxHome({
     setShowReactionEmojiPicker(false);
     setHistoryModalEmailId(null);
     setCopiedProofId(null);
+    setLightboxImage(null);
   }, [selectedEmailId]);
 
   useEffect(() => {
@@ -869,6 +947,7 @@ export function MailboxHome({
             proofHash:
               typeof data.proofHash === 'string' ? data.proofHash : undefined,
             originalSnapshot: normalizeOriginalSnapshot(data.originalSnapshot),
+            attachments: normalizeAttachments(data.attachments),
             editHistory: normalizeEditHistory(data.editHistory),
             destructDurationSeconds:
               data.destructDurationSeconds === 60 ||
@@ -1133,6 +1212,7 @@ export function MailboxHome({
         Boolean(editingEmail) ||
         Boolean(unsendTarget) ||
         Boolean(historyModalEmailId) ||
+        Boolean(lightboxImage) ||
         confirmEmptyTrashOpen;
 
       if (e.key === 'Escape') {
@@ -1237,6 +1317,7 @@ export function MailboxHome({
     unsendTarget,
     unsendingId,
     historyModalEmailId,
+    lightboxImage,
     confirmEmptyTrashOpen,
     emptyingTrash,
     showReactionEmojiPicker,
@@ -1274,7 +1355,10 @@ export function MailboxHome({
           item.senderName.toLowerCase().includes(queryLower) ||
           item.senderEmail.toLowerCase().includes(queryLower) ||
           item.recipientEmail.toLowerCase().includes(queryLower) ||
-          (item.recipientName || '').toLowerCase().includes(queryLower)
+          (item.recipientName || '').toLowerCase().includes(queryLower) ||
+          (item.attachments ?? []).some((att) =>
+            att.name.toLowerCase().includes(queryLower)
+          )
         );
       });
   }, [emails, activeFolder, searchQuery, vaultUnlocked]);
@@ -2471,9 +2555,138 @@ export function MailboxHome({
     });
   };
 
+  const isReplyUploadingAttachments = replyAttachments.some(
+    (item) => item.status === 'compressing' || item.status === 'uploading'
+  );
+
+  const handleReplyFilesSelected = (fileList: FileList) => {
+    const incomingFiles = Array.from(fileList);
+    if (incomingFiles.length === 0) return;
+    setReplyError(null);
+
+    const remainingSlots = MAX_ATTACHMENTS_PER_EMAIL - replyAttachments.length;
+    if (remainingSlots <= 0) {
+      setReplyError(
+        `You can attach up to ${MAX_ATTACHMENTS_PER_EMAIL} files per reply.`
+      );
+      return;
+    }
+
+    const acceptedFiles = incomingFiles.slice(0, remainingSlots);
+    if (incomingFiles.length > remainingSlots) {
+      setReplyError(
+        `Only ${MAX_ATTACHMENTS_PER_EMAIL} attachments are allowed per reply. Extra files were skipped.`
+      );
+    }
+
+    acceptedFiles.forEach((file) => {
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const isImage = isSupportedImageFile(file);
+      const previewUrl = isImage ? URL.createObjectURL(file) : undefined;
+
+      const initialItem: PendingAttachment = {
+        id,
+        name: file.name,
+        isImage,
+        originalSize: file.size,
+        status: isImage ? 'compressing' : 'uploading',
+        progress: 0,
+        previewUrl,
+      };
+
+      setReplyAttachments((prev) => [...prev, initialItem]);
+
+      void processAndUploadAttachment(file, {
+        onStage: (stage) => {
+          setReplyAttachments((prev) =>
+            prev.map((item) =>
+              item.id === id ? { ...item, status: stage } : item
+            )
+          );
+        },
+        onCompressed: ({ originalSize, compressedSize }) => {
+          setReplyAttachments((prev) =>
+            prev.map((item) =>
+              item.id === id
+                ? { ...item, originalSize, compressedSize }
+                : item
+            )
+          );
+        },
+        onProgress: (progress) => {
+          setReplyAttachments((prev) =>
+            prev.map((item) =>
+              item.id === id ? { ...item, progress } : item
+            )
+          );
+        },
+      })
+        .then(({ attachment, compressedSize }) => {
+          setReplyAttachments((prev) =>
+            prev.map((item) =>
+              item.id === id
+                ? {
+                    ...item,
+                    status: 'done',
+                    progress: 100,
+                    compressedSize,
+                    attachment,
+                  }
+                : item
+            )
+          );
+        })
+        .catch((err) => {
+          const message =
+            err instanceof Error ? err.message : 'Failed to upload attachment.';
+          setReplyAttachments((prev) =>
+            prev.map((item) =>
+              item.id === id
+                ? { ...item, status: 'error', error: message }
+                : item
+            )
+          );
+        });
+    });
+  };
+
+  const handleRemoveReplyAttachment = (id: string) => {
+    setReplyAttachments((prev) => {
+      const target = prev.find((item) => item.id === id);
+      if (target?.previewUrl && target.previewUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(target.previewUrl);
+      }
+      return prev.filter((item) => item.id !== id);
+    });
+    if (replyError) setReplyError(null);
+  };
+
+  const clearReplyAttachments = () => {
+    setReplyAttachments((prev) => {
+      prev.forEach((item) => {
+        if (item.previewUrl && item.previewUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(item.previewUrl);
+        }
+      });
+      return [];
+    });
+  };
+
   const handleSendReply = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedEmail || replySending) return;
+
+    if (isReplyUploadingAttachments) {
+      setReplyError(
+        'Please wait for your attachments to finish uploading before sending.'
+      );
+      return;
+    }
+
+    if (replyAttachments.some((item) => item.status === 'error')) {
+      setReplyError('Please remove failed attachments before sending.');
+      return;
+    }
 
     if (!replyBody.trim()) {
       setReplyError('Please write a reply message before sending.');
@@ -2548,6 +2761,10 @@ export function MailboxHome({
       : effectiveDisplayName.trim().slice(0, 80);
     const cleanReplyBody = replyBody.slice(0, 10000);
 
+    const completedReplyAttachments = replyAttachments
+      .filter((item) => item.status === 'done' && item.attachment)
+      .map((item) => item.attachment!);
+
     let proof;
     try {
       proof = await generateEmailProof({
@@ -2555,6 +2772,7 @@ export function MailboxHome({
         recipientEmail: replyToEmail,
         subject: replySubject,
         body: cleanReplyBody,
+        attachments: completedReplyAttachments,
       });
     } catch {
       setReplyError('Unable to generate cryptographic proof for this reply.');
@@ -2564,6 +2782,10 @@ export function MailboxHome({
 
     const senderDocRef = doc(collection(db, 'emails'));
     const recipientDocRef = doc(collection(db, 'emails'));
+    const replyAttachmentFields =
+      completedReplyAttachments.length > 0
+        ? { attachments: completedReplyAttachments }
+        : {};
 
     const batch = writeBatch(db);
     batch.set(senderDocRef, {
@@ -2580,6 +2802,7 @@ export function MailboxHome({
       recipientName: resolvedRecipientName,
       subject: replySubject,
       body: cleanReplyBody,
+      ...replyAttachmentFields,
       isRead: false,
       isStarred: false,
       type: 'user_mail',
@@ -2604,6 +2827,7 @@ export function MailboxHome({
       recipientName: resolvedRecipientName,
       subject: replySubject,
       body: cleanReplyBody,
+      ...replyAttachmentFields,
       isRead: false,
       isStarred: false,
       type: 'user_mail',
@@ -2633,6 +2857,7 @@ export function MailboxHome({
     setReplyBody('');
     setReplyFromEmail('');
     setReplyDestructDurationSeconds(null);
+    clearReplyAttachments();
     setReplyOpen(false);
     setShowReplyQuotedPreview(false);
     setShowReplyEmojiPicker(false);
@@ -4517,6 +4742,15 @@ export function MailboxHome({
                         {selectedEmail.body}
                       </div>
 
+                      {selectedEmail.attachments &&
+                        selectedEmail.attachments.length > 0 && (
+                          <EmailAttachmentsSection
+                            attachments={selectedEmail.attachments}
+                            hasProofHash={Boolean(selectedEmail.proofHash)}
+                            onImageClick={(img) => setLightboxImage(img)}
+                          />
+                        )}
+
                       {/* Emoji Reactions Bar & Active Reaction Pills */}
                       {selectedEmail.folder !== 'trash' && (
                         <div className="max-w-3xl space-y-3 pt-1">
@@ -4760,6 +4994,7 @@ export function MailboxHome({
                                         setReplyOpen(false);
                                         setReplyFromEmail('');
                                         setReplyDestructDurationSeconds(null);
+                                        clearReplyAttachments();
                                         setReplyError(null);
                                         setShowReplyEmojiPicker(false);
                                       }}
@@ -4800,6 +5035,12 @@ export function MailboxHome({
                                       className="block w-full resize-y min-h-[130px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-3 text-sm leading-relaxed text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-100 dark:disabled:bg-slate-800"
                                     />
                                   </div>
+
+                                  <AttachmentChipsList
+                                    items={replyAttachments}
+                                    disabled={replySending}
+                                    onRemove={handleRemoveReplyAttachment}
+                                  />
 
                                   {/* Collapsed Quoted Previous Message Preview */}
                                   <div>
@@ -4868,6 +5109,15 @@ export function MailboxHome({
                                         <Smile className="h-4 w-4 text-orange-500" />
                                         <span>Emoji</span>
                                       </button>
+
+                                      <AttachFileButton
+                                        currentCount={replyAttachments.length}
+                                        disabled={replySending}
+                                        compact
+                                        onFilesSelected={
+                                          handleReplyFilesSelected
+                                        }
+                                      />
 
                                       <div
                                         className={`relative inline-flex min-h-[38px] items-center rounded-xl border transition-colors ${
@@ -4938,6 +5188,7 @@ export function MailboxHome({
                                         onClick={() => {
                                           setReplyOpen(false);
                                           setReplyDestructDurationSeconds(null);
+                                          clearReplyAttachments();
                                           setReplyError(null);
                                           setShowReplyEmojiPicker(false);
                                         }}
@@ -4947,13 +5198,21 @@ export function MailboxHome({
                                       </button>
                                       <button
                                         type="submit"
-                                        disabled={replySending}
+                                        disabled={
+                                          replySending ||
+                                          isReplyUploadingAttachments
+                                        }
                                         className="min-h-[38px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-1.5 text-xs font-semibold text-white shadow-sm shadow-blue-600/20 transition-all hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-70 whitespace-nowrap"
                                       >
                                         {replySending ? (
                                           <>
                                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
                                             <span>Sending reply...</span>
+                                          </>
+                                        ) : isReplyUploadingAttachments ? (
+                                          <>
+                                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                            <span>Uploading...</span>
                                           </>
                                         ) : (
                                           <>
@@ -5338,6 +5597,29 @@ export function MailboxHome({
                                       ⏳ Self-destruct
                                     </span>
                                   )}
+                                  {emailItem.attachments &&
+                                    emailItem.attachments.length > 0 && (
+                                      <span
+                                        title={`${emailItem.attachments.length} ${
+                                          emailItem.attachments.length === 1
+                                            ? 'attachment'
+                                            : 'attachments'
+                                        }`}
+                                        aria-label={`${emailItem.attachments.length} ${
+                                          emailItem.attachments.length === 1
+                                            ? 'attachment'
+                                            : 'attachments'
+                                        }`}
+                                        className="shrink-0 inline-flex items-center gap-0.5 text-slate-400 dark:text-slate-500"
+                                      >
+                                        <Paperclip className="h-3.5 w-3.5" />
+                                        {emailItem.attachments.length > 1 && (
+                                          <span className="font-mono text-[10px] font-semibold tabular-nums">
+                                            {emailItem.attachments.length}
+                                          </span>
+                                        )}
+                                      </span>
+                                    )}
                                   {emailItem.isEdited && (
                                     <span className="shrink-0 text-[11px] font-medium text-amber-600 dark:text-amber-400">
                                       (Edited)
@@ -6278,7 +6560,7 @@ export function MailboxHome({
                 </div>
 
                 {historyModalEmail.originalSnapshot ? (
-                  <div className="space-y-1.5">
+                  <div className="space-y-2">
                     <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                       {historyModalEmail.originalSnapshot.subject ||
                         '(No subject)'}
@@ -6286,6 +6568,38 @@ export function MailboxHome({
                     <p className="text-sm leading-relaxed text-slate-700 dark:text-slate-300 whitespace-pre-wrap break-words">
                       {historyModalEmail.originalSnapshot.body}
                     </p>
+                    {historyModalEmail.originalSnapshot.attachments &&
+                      historyModalEmail.originalSnapshot.attachments.length >
+                        0 && (
+                        <div className="pt-2 border-t border-emerald-200/70 dark:border-emerald-500/20 space-y-1.5">
+                          <p className="text-[11px] font-semibold uppercase tracking-wider text-emerald-800 dark:text-emerald-300">
+                            Verified Original Attachments (
+                            {
+                              historyModalEmail.originalSnapshot.attachments
+                                .length
+                            }
+                            )
+                          </p>
+                          <div className="flex flex-wrap gap-1.5">
+                            {historyModalEmail.originalSnapshot.attachments.map(
+                              (att, idx) => (
+                                <a
+                                  key={`${att.url}-${idx}`}
+                                  href={att.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 dark:border-emerald-500/30 bg-white/80 dark:bg-slate-900/80 px-2.5 py-1 text-xs font-medium text-emerald-900 dark:text-emerald-200 hover:bg-emerald-100/80 dark:hover:bg-emerald-500/20"
+                                >
+                                  <Paperclip className="h-3 w-3 shrink-0" />
+                                  <span className="max-w-[200px] truncate">
+                                    {att.name}
+                                  </span>
+                                </a>
+                              )
+                            )}
+                          </div>
+                        </div>
+                      )}
                   </div>
                 ) : (
                   <p className="text-xs italic text-slate-500 dark:text-slate-400">
@@ -6464,6 +6778,11 @@ export function MailboxHome({
         onClose={() => setSecurityModalOpen(false)}
         onNotify={(msg) => setToastMessage(msg)}
         onFatalError={(err) => setFatalError(err)}
+      />
+
+      <ImageLightboxModal
+        image={lightboxImage}
+        onClose={() => setLightboxImage(null)}
       />
 
       {toastMessage && (

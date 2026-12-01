@@ -45,6 +45,61 @@ service cloud.firestore {
       return email == 'verify@dakbox.com';
     }
 
+    function isValidCloudinaryUrl(url) {
+      return url is string
+        && url.size() >= 30
+        && url.size() <= 1000
+        && url.matches('^https://res\\.cloudinary\\.com/c30gd0wd/.+$');
+    }
+
+    function isValidEmailAttachment(att) {
+      return att is map
+        && att.keys().hasAll([
+          'name',
+          'url',
+          'publicId',
+          'resourceType',
+          'size',
+          'format',
+          'isImage'
+        ])
+        && att.keys().hasOnly([
+          'name',
+          'url',
+          'publicId',
+          'resourceType',
+          'size',
+          'format',
+          'isImage'
+        ])
+        && att.name is string
+        && att.name.size() >= 1
+        && att.name.size() <= 255
+        && isValidCloudinaryUrl(att.url)
+        && att.publicId is string
+        && att.publicId.size() >= 1
+        && att.publicId.size() <= 255
+        && att.resourceType is string
+        && (att.resourceType in ['image', 'raw', 'video', 'auto'])
+        && att.size is int
+        && att.size >= 1
+        && att.size <= 5242880
+        && att.format is string
+        && att.format.size() >= 1
+        && att.format.size() <= 20
+        && att.isImage is bool;
+    }
+
+    function isValidSnapshotAttachment(att) {
+      return att is map
+        && att.keys().hasAll(['name', 'url'])
+        && att.keys().hasOnly(['name', 'url'])
+        && att.name is string
+        && att.name.size() >= 1
+        && att.name.size() <= 255
+        && isValidCloudinaryUrl(att.url);
+    }
+
     function isValidUserDirectoryEntry(data, emailId) {
       return data.keys().hasAll(['uid', 'email', 'displayName'])
         && data.keys().hasOnly([
@@ -148,6 +203,7 @@ service cloud.firestore {
           'editedAt',
           'proofHash',
           'originalSnapshot',
+          'attachments',
           'editHistory',
           'destructDurationSeconds',
           'expiresAt',
@@ -186,7 +242,7 @@ service cloud.firestore {
         && (!('originalSnapshot' in data) || (
           data.originalSnapshot is map
           && data.originalSnapshot.keys().hasAll(['subject', 'body', 'sentAt'])
-          && data.originalSnapshot.keys().hasOnly(['subject', 'body', 'sentAt'])
+          && data.originalSnapshot.keys().hasOnly(['subject', 'body', 'sentAt', 'attachments'])
           && data.originalSnapshot.subject is string
           && data.originalSnapshot.subject.size() <= 200
           && data.originalSnapshot.body is string
@@ -194,6 +250,20 @@ service cloud.firestore {
           && data.originalSnapshot.body.size() <= 10000
           && data.originalSnapshot.sentAt is int
           && data.originalSnapshot.sentAt > 0
+          && (!('attachments' in data.originalSnapshot) || (
+            data.originalSnapshot.attachments is list
+            && data.originalSnapshot.attachments.size() <= 3
+            && (data.originalSnapshot.attachments.size() < 1 || isValidSnapshotAttachment(data.originalSnapshot.attachments[0]))
+            && (data.originalSnapshot.attachments.size() < 2 || isValidSnapshotAttachment(data.originalSnapshot.attachments[1]))
+            && (data.originalSnapshot.attachments.size() < 3 || isValidSnapshotAttachment(data.originalSnapshot.attachments[2]))
+          ))
+        ))
+        && (!('attachments' in data) || (
+          data.attachments is list
+          && data.attachments.size() <= 3
+          && (data.attachments.size() < 1 || isValidEmailAttachment(data.attachments[0]))
+          && (data.attachments.size() < 2 || isValidEmailAttachment(data.attachments[1]))
+          && (data.attachments.size() < 3 || isValidEmailAttachment(data.attachments[2]))
         ))
         && (!('editHistory' in data) || (
           data.editHistory is list
@@ -369,7 +439,7 @@ service cloud.firestore {
             || get(/databases/$(database)/documents/user_directory/$(incoming().recipientEmail)).data.uid == incoming().ownerUid)
         ));
 
-      // Enforce immutability of originalSnapshot, proofHash, senderUid, recipientUid, senderEmail, ownerUid, type, createdAt
+      // Enforce immutability of originalSnapshot, proofHash, attachments, senderUid, recipientUid, senderEmail, ownerUid, type, createdAt
       allow update: if isSignedIn()
         && isValidId(emailId)
         && resource != null
@@ -377,6 +447,7 @@ service cloud.firestore {
         && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
           'originalSnapshot',
           'proofHash',
+          'attachments',
           'senderUid',
           'recipientUid',
           'senderEmail'

@@ -14,7 +14,16 @@ import { useDakBoxTheme } from '../contexts/ThemeContext';
 import {
   DESTRUCT_TIMER_OPTIONS,
   DestructDurationSeconds,
+  EmailAttachment,
 } from '../types/email';
+import {
+  isSupportedImageFile,
+  MAX_ATTACHMENTS_PER_EMAIL,
+  PendingAttachment,
+  pendingFromCompletedAttachment,
+  processAndUploadAttachment,
+} from '../utils/attachments';
+import { AttachFileButton, AttachmentChipsList } from './AttachmentCards';
 import {
   buildDakBoxEmail,
   DAKBOX_DOMAIN,
@@ -59,6 +68,7 @@ interface ComposeDraft {
   subject: string;
   body: string;
   destructDurationSeconds: DestructDurationSeconds | null;
+  attachments?: EmailAttachment[];
   updatedAt: number;
 }
 
@@ -75,6 +85,20 @@ function isValidDestructDuration(
   return value === 60 || value === 600 || value === 3600 || value === 86400;
 }
 
+function isValidDraftAttachment(item: unknown): item is EmailAttachment {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+  const obj = item as Record<string, unknown>;
+  return (
+    typeof obj.name === 'string' &&
+    typeof obj.url === 'string' &&
+    typeof obj.publicId === 'string' &&
+    typeof obj.resourceType === 'string' &&
+    typeof obj.size === 'number' &&
+    typeof obj.format === 'string' &&
+    typeof obj.isImage === 'boolean'
+  );
+}
+
 function readStoredDraft(uid: string): ComposeDraft | null {
   if (typeof window === 'undefined' || !uid) return null;
   try {
@@ -82,6 +106,9 @@ function readStoredDraft(uid: string): ComposeDraft | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<ComposeDraft>;
     if (!parsed || typeof parsed !== 'object') return null;
+    const parsedAttachments = Array.isArray(parsed.attachments)
+      ? parsed.attachments.filter(isValidDraftAttachment).slice(0, MAX_ATTACHMENTS_PER_EMAIL)
+      : [];
     return {
       fromEmail: typeof parsed.fromEmail === 'string' ? parsed.fromEmail : '',
       recipientInput:
@@ -93,6 +120,7 @@ function readStoredDraft(uid: string): ComposeDraft | null {
       )
         ? parsed.destructDurationSeconds
         : null,
+      attachments: parsedAttachments,
       updatedAt:
         typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
     };
@@ -105,7 +133,10 @@ export function hasStoredComposeDraft(uid: string): boolean {
   const draft = readStoredDraft(uid);
   if (!draft) return false;
   return Boolean(
-    draft.recipientInput.trim() || draft.subject.trim() || draft.body.trim()
+    draft.recipientInput.trim() ||
+      draft.subject.trim() ||
+      draft.body.trim() ||
+      (draft.attachments && draft.attachments.length > 0)
   );
 }
 
@@ -143,6 +174,7 @@ export function ComposeModal({
   const [body, setBody] = useState('');
   const [destructDurationSeconds, setDestructDurationSeconds] =
     useState<DestructDurationSeconds | null>(null);
+  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -172,11 +204,16 @@ export function ComposeModal({
       setSubject(saved.subject);
       setBody(saved.body);
       setDestructDurationSeconds(saved.destructDurationSeconds);
+      const savedPending = (saved.attachments ?? []).map(
+        pendingFromCompletedAttachment
+      );
+      setAttachments(savedPending);
       onDraftChange?.(
         Boolean(
           saved.recipientInput.trim() ||
             saved.subject.trim() ||
-            saved.body.trim()
+            saved.body.trim() ||
+            savedPending.length > 0
         )
       );
     } else {
@@ -185,6 +222,7 @@ export function ComposeModal({
       setSubject('');
       setBody('');
       setDestructDurationSeconds(null);
+      setAttachments([]);
       onDraftChange?.(false);
     }
     setError(null);
@@ -195,8 +233,14 @@ export function ComposeModal({
   // Auto-save unsent draft to localStorage
   useEffect(() => {
     if (hydratedUidRef.current !== currentUser.uid) return;
+    const completedAttachments = attachments
+      .filter((item) => item.status === 'done' && item.attachment)
+      .map((item) => item.attachment!);
     const hasContent = Boolean(
-      recipientInput.trim() || subject.trim() || body.trim()
+      recipientInput.trim() ||
+        subject.trim() ||
+        body.trim() ||
+        completedAttachments.length > 0
     );
     if (!hasContent) {
       removeStoredDraft(currentUser.uid);
@@ -210,6 +254,7 @@ export function ComposeModal({
         subject,
         body,
         destructDurationSeconds,
+        attachments: completedAttachments,
         updatedAt: Date.now(),
       };
       window.localStorage.setItem(
@@ -227,6 +272,7 @@ export function ComposeModal({
     subject,
     body,
     destructDurationSeconds,
+    attachments,
     onDraftChange,
   ]);
 
@@ -291,7 +337,14 @@ export function ComposeModal({
   if (!isOpen) return null;
 
   const hasDraftContent = Boolean(
-    recipientInput.trim() || subject.trim() || body.trim()
+    recipientInput.trim() ||
+      subject.trim() ||
+      body.trim() ||
+      attachments.some((a) => a.status === 'done')
+  );
+
+  const isUploadingAttachments = attachments.some(
+    (item) => item.status === 'compressing' || item.status === 'uploading'
   );
 
   const syncCursorPosition = () => {
@@ -342,6 +395,106 @@ export function ComposeModal({
     onClose();
   };
 
+  const handleFilesSelected = (fileList: FileList) => {
+    const incomingFiles = Array.from(fileList);
+    if (incomingFiles.length === 0) return;
+    setError(null);
+
+    const remainingSlots = MAX_ATTACHMENTS_PER_EMAIL - attachments.length;
+    if (remainingSlots <= 0) {
+      setError(`You can attach up to ${MAX_ATTACHMENTS_PER_EMAIL} files per email.`);
+      return;
+    }
+
+    const acceptedFiles = incomingFiles.slice(0, remainingSlots);
+    if (incomingFiles.length > remainingSlots) {
+      setError(
+        `Only ${MAX_ATTACHMENTS_PER_EMAIL} attachments are allowed per email. Extra files were skipped.`
+      );
+    }
+
+    acceptedFiles.forEach((file) => {
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const isImage = isSupportedImageFile(file);
+      const previewUrl = isImage ? URL.createObjectURL(file) : undefined;
+
+      const initialItem: PendingAttachment = {
+        id,
+        name: file.name,
+        isImage,
+        originalSize: file.size,
+        status: isImage ? 'compressing' : 'uploading',
+        progress: 0,
+        previewUrl,
+      };
+
+      setAttachments((prev) => [...prev, initialItem]);
+
+      void processAndUploadAttachment(file, {
+        onStage: (stage) => {
+          setAttachments((prev) =>
+            prev.map((item) =>
+              item.id === id ? { ...item, status: stage } : item
+            )
+          );
+        },
+        onCompressed: ({ originalSize, compressedSize }) => {
+          setAttachments((prev) =>
+            prev.map((item) =>
+              item.id === id
+                ? { ...item, originalSize, compressedSize }
+                : item
+            )
+          );
+        },
+        onProgress: (progress) => {
+          setAttachments((prev) =>
+            prev.map((item) =>
+              item.id === id ? { ...item, progress } : item
+            )
+          );
+        },
+      })
+        .then(({ attachment, compressedSize }) => {
+          setAttachments((prev) =>
+            prev.map((item) =>
+              item.id === id
+                ? {
+                    ...item,
+                    status: 'done',
+                    progress: 100,
+                    compressedSize,
+                    attachment,
+                  }
+                : item
+            )
+          );
+        })
+        .catch((err) => {
+          const message =
+            err instanceof Error ? err.message : 'Failed to upload attachment.';
+          setAttachments((prev) =>
+            prev.map((item) =>
+              item.id === id
+                ? { ...item, status: 'error', error: message }
+                : item
+            )
+          );
+        });
+    });
+  };
+
+  const handleRemoveAttachment = (id: string) => {
+    setAttachments((prev) => {
+      const target = prev.find((item) => item.id === id);
+      if (target?.previewUrl && target.previewUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(target.previewUrl);
+      }
+      return prev.filter((item) => item.id !== id);
+    });
+    if (error) setError(null);
+  };
+
   const handleDiscard = () => {
     if (sending) return;
     setError(null);
@@ -351,6 +504,12 @@ export function ComposeModal({
     setBody('');
     setFromEmail(primaryEmail);
     setDestructDurationSeconds(null);
+    attachments.forEach((item) => {
+      if (item.previewUrl && item.previewUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(item.previewUrl);
+      }
+    });
+    setAttachments([]);
     removeStoredDraft(currentUser.uid);
     onDraftChange?.(false);
     onClose();
@@ -360,6 +519,16 @@ export function ComposeModal({
     e.preventDefault();
     if (sending) return;
     setError(null);
+
+    if (isUploadingAttachments) {
+      setError('Please wait for your attachments to finish uploading before sending.');
+      return;
+    }
+
+    if (attachments.some((item) => item.status === 'error')) {
+      setError('Please remove failed attachments before sending.');
+      return;
+    }
 
     const trimmedRecipient = recipientInput.trim().toLowerCase();
     if (!trimmedRecipient) {
@@ -458,6 +627,10 @@ export function ComposeModal({
       .trim()
       .slice(0, 80);
 
+    const completedAttachments = attachments
+      .filter((item) => item.status === 'done' && item.attachment)
+      .map((item) => item.attachment!);
+
     let proof;
     try {
       proof = await generateEmailProof({
@@ -465,6 +638,7 @@ export function ComposeModal({
         recipientEmail,
         subject: cleanSubject,
         body: cleanBody,
+        attachments: completedAttachments,
       });
     } catch {
       setError('Unable to generate cryptographic proof for this message.');
@@ -474,6 +648,10 @@ export function ComposeModal({
 
     const senderDocRef = doc(collection(db, 'emails'));
     const recipientDocRef = doc(collection(db, 'emails'));
+    const attachmentFields =
+      completedAttachments.length > 0
+        ? { attachments: completedAttachments }
+        : {};
 
     const batch = writeBatch(db);
     batch.set(senderDocRef, {
@@ -488,6 +666,7 @@ export function ComposeModal({
       recipientName: effectiveRecipientName,
       subject: cleanSubject,
       body: cleanBody,
+      ...attachmentFields,
       isRead: false,
       isStarred: false,
       type: 'user_mail',
@@ -510,6 +689,7 @@ export function ComposeModal({
       recipientName: effectiveRecipientName,
       subject: cleanSubject,
       body: cleanBody,
+      ...attachmentFields,
       isRead: false,
       isStarred: false,
       type: 'user_mail',
@@ -554,6 +734,12 @@ export function ComposeModal({
     setBody('');
     setFromEmail(primaryEmail);
     setDestructDurationSeconds(null);
+    attachments.forEach((item) => {
+      if (item.previewUrl && item.previewUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(item.previewUrl);
+      }
+    });
+    setAttachments([]);
     setShowEmojiPicker(false);
     setError(null);
     setSending(false);
@@ -737,10 +923,16 @@ export function ComposeModal({
                 onKeyUp={syncCursorPosition}
                 onSelect={syncCursorPosition}
                 onBlur={syncCursorPosition}
-                placeholder="Write your message here... Use the emoji button below to insert emojis."
+                placeholder="Write your message here... Use the emoji or attach buttons below."
                 className="mt-1.5 block w-full resize-y min-h-[180px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-3 text-sm leading-relaxed text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50 dark:disabled:bg-slate-900"
               />
             </div>
+
+            <AttachmentChipsList
+              items={attachments}
+              disabled={sending}
+              onRemove={handleRemoveAttachment}
+            />
           </div>
 
           {/* Emoji Picker Popover */}
@@ -778,6 +970,12 @@ export function ComposeModal({
                 <Smile className="h-4 w-4 text-orange-500" />
                 <span>Emoji</span>
               </button>
+
+              <AttachFileButton
+                currentCount={attachments.length}
+                disabled={sending}
+                onFilesSelected={handleFilesSelected}
+              />
 
               <div
                 className={`relative inline-flex min-h-[40px] items-center rounded-xl border transition-colors ${
@@ -837,13 +1035,18 @@ export function ComposeModal({
               </button>
               <button
                 type="submit"
-                disabled={sending}
+                disabled={sending || isUploadingAttachments}
                 className="min-h-[40px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 sm:px-5 py-2 text-xs sm:text-sm font-semibold text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap shrink-0"
               >
                 {sending ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />
                     <span>Sending...</span>
+                  </>
+                ) : isUploadingAttachments ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>Uploading...</span>
                   </>
                 ) : (
                   <>

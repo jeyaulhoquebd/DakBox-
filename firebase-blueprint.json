@@ -299,7 +299,11 @@
         },
         "originalSnapshot": {
           "type": "object",
-          "description": "Immutable original message snapshot ({ subject, body, sentAt }) captured at send/reply time."
+          "description": "Immutable original message snapshot ({ subject, body, sentAt, attachments? }) captured at send/reply time."
+        },
+        "attachments": {
+          "type": "array",
+          "description": "Optional list of up to 3 Cloudinary-hosted image or document attachments ({ name, url, publicId, resourceType, size, format, isImage })."
         },
         "editHistory": {
           "type": "array",

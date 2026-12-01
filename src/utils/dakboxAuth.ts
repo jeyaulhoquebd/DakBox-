@@ -652,17 +652,29 @@ export async function generateEmailProof(params: {
   subject: string;
   body: string;
   sentAt?: number;
+  attachments?: Array<{ name: string; url: string }>;
 }): Promise<{
   proofHash: string;
   originalSnapshot: {
     subject: string;
     body: string;
     sentAt: number;
+    attachments?: Array<{ name: string; url: string }>;
   };
   editHistory: [];
 }> {
   const sentAt = params.sentAt ?? Date.now();
-  const payload = `${params.senderEmail}${params.recipientEmail}${params.subject}${params.body}${sentAt}`;
+  const snapshotAttachments =
+    params.attachments && params.attachments.length > 0
+      ? params.attachments.map((att) => ({
+          name: att.name,
+          url: att.url,
+        }))
+      : undefined;
+  const attachmentSignature = snapshotAttachments
+    ? JSON.stringify(snapshotAttachments)
+    : '';
+  const payload = `${params.senderEmail}${params.recipientEmail}${params.subject}${params.body}${sentAt}${attachmentSignature}`;
   if (typeof window === 'undefined' || !window.crypto?.subtle) {
     throw new Error(
       'Web Crypto API is unavailable in this browser to generate a tamper-proof message signature.'
@@ -682,6 +694,7 @@ export async function generateEmailProof(params: {
       subject: params.subject,
       body: params.body,
       sentAt,
+      ...(snapshotAttachments ? { attachments: snapshotAttachments } : {}),
     },
     editHistory: [],
   };
