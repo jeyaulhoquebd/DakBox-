@@ -40,6 +40,8 @@ import {
   Clock,
   Columns2,
   Copy,
+  Eye,
+  EyeOff,
   Flame,
   History,
   Hourglass,
@@ -62,6 +64,7 @@ import {
   RotateCcw,
   Search,
   Send,
+  Shield,
   ShieldCheck,
   Smile,
   SmilePlus,
@@ -76,10 +79,13 @@ import {
   DakBoxEmail,
   DESTRUCT_TIMER_OPTIONS,
   DestructDurationSeconds,
+  EMAIL_VIBE_OPTIONS,
   EmailAttachment,
   EmailEditHistoryEntry,
   EmailOriginalSnapshot,
   EmailSnapshotAttachment,
+  EmailVibe,
+  EncryptedPayload,
   MailboxNavFolder,
 } from '../types/email';
 import {
@@ -139,6 +145,15 @@ import {
   EmailAttachmentsSection,
   ImageLightboxModal,
 } from './AttachmentCards';
+import {
+  hasCelebratedEmail,
+  launchCelebrationConfetti,
+  markEmailCelebrated,
+} from '../utils/confettiEffect';
+import {
+  decryptEmailBody,
+  ENCRYPTED_PLACEHOLDER_BODY,
+} from '../utils/emailCrypto';
 
 interface MailboxHomeProps {
   firebaseUser: FirebaseUser;
@@ -289,6 +304,26 @@ function normalizeAttachments(raw: unknown): EmailAttachment[] | undefined {
   return cleaned.length > 0 ? cleaned : undefined;
 }
 
+function normalizeEncryptedPayload(raw: unknown): EncryptedPayload | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.ciphertext !== 'string' ||
+    typeof obj.iv !== 'string' ||
+    typeof obj.salt !== 'string' ||
+    !obj.ciphertext ||
+    !obj.iv ||
+    !obj.salt
+  ) {
+    return null;
+  }
+  return {
+    ciphertext: obj.ciphertext,
+    iv: obj.iv,
+    salt: obj.salt,
+  };
+}
+
 function normalizeOriginalSnapshot(
   raw: unknown
 ): EmailOriginalSnapshot | null {
@@ -302,11 +337,13 @@ function normalizeOriginalSnapshot(
     return null;
   }
   const snapshotAttachments = normalizeSnapshotAttachments(obj.attachments);
+  const encryptedPayload = normalizeEncryptedPayload(obj.encryptedPayload);
   return {
     subject: obj.subject,
     body: obj.body,
     sentAt: obj.sentAt,
     ...(snapshotAttachments ? { attachments: snapshotAttachments } : {}),
+    ...(encryptedPayload ? { encryptedPayload } : {}),
   };
 }
 
@@ -380,6 +417,14 @@ export function MailboxHome({
   });
   const doNotDisturbRef = useRef<boolean>(doNotDisturb);
   doNotDisturbRef.current = doNotDisturb;
+
+  const [privacyMode, setPrivacyMode] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('dakbox_privacy_mode') === 'true';
+    } catch {
+      return false;
+    }
+  });
 
   const [notifPermission, setNotifPermission] =
     useState<BrowserNotificationPermissionState>(() =>
@@ -476,6 +521,7 @@ export function MailboxHome({
   const [replyFromEmail, setReplyFromEmail] = useState('');
   const [replyDestructDurationSeconds, setReplyDestructDurationSeconds] =
     useState<DestructDurationSeconds | null>(null);
+  const [replyVibe, setReplyVibe] = useState<EmailVibe>('normal');
   const [replyAttachments, setReplyAttachments] = useState<PendingAttachment[]>([]);
   const [replySending, setReplySending] = useState(false);
   const [replyError, setReplyError] = useState<string | null>(null);
@@ -533,6 +579,18 @@ export function MailboxHome({
   );
   const [copiedProofId, setCopiedProofId] = useState<string | null>(null);
 
+  // Password-Locked Email decryption state (React memory ONLY — never persisted)
+  const [decryptedBody, setDecryptedBody] = useState<string | null>(null);
+  const [unlockPasswordInput, setUnlockPasswordInput] = useState('');
+  const [showUnlockPassword, setShowUnlockPassword] = useState(false);
+  const [decryptError, setDecryptError] = useState<string | null>(null);
+  const [decrypting, setDecrypting] = useState(false);
+
+  // Anti-Capture Spotlight Hold-to-Read & Watermark state
+  const [antiCaptureRevealed, setAntiCaptureRevealed] = useState(false);
+  const [antiCaptureWatermarkTime, setAntiCaptureWatermarkTime] =
+    useState<string>(() => new Date().toLocaleString());
+
   useEffect(() => {
     setHasComposeDraft(hasStoredComposeDraft(firebaseUser.uid));
   }, [firebaseUser.uid]);
@@ -552,6 +610,14 @@ export function MailboxHome({
       // Ignore storage errors
     }
   }, [doNotDisturb]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('dakbox_privacy_mode', String(privacyMode));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [privacyMode]);
 
   useEffect(() => {
     if (doNotDisturb) return;
@@ -724,6 +790,7 @@ export function MailboxHome({
     setReplyBody('');
     setReplyFromEmail('');
     setReplyDestructDurationSeconds(null);
+    setReplyVibe('normal');
     setReplyAttachments((prev) => {
       prev.forEach((item) => {
         if (item.previewUrl && item.previewUrl.startsWith('blob:')) {
@@ -740,7 +807,38 @@ export function MailboxHome({
     setHistoryModalEmailId(null);
     setCopiedProofId(null);
     setLightboxImage(null);
+    setDecryptedBody(null);
+    setUnlockPasswordInput('');
+    setShowUnlockPassword(false);
+    setDecryptError(null);
+    setDecrypting(false);
+    setAntiCaptureRevealed(false);
+    setAntiCaptureWatermarkTime(new Date().toLocaleString());
   }, [selectedEmailId]);
+
+  useEffect(() => {
+    if (!antiCaptureRevealed) return;
+    const hideImmediately = () => {
+      setAntiCaptureRevealed(false);
+    };
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        setAntiCaptureRevealed(false);
+      }
+    };
+    window.addEventListener('mouseup', hideImmediately);
+    window.addEventListener('touchend', hideImmediately);
+    window.addEventListener('touchcancel', hideImmediately);
+    window.addEventListener('blur', hideImmediately);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      window.removeEventListener('mouseup', hideImmediately);
+      window.removeEventListener('touchend', hideImmediately);
+      window.removeEventListener('touchcancel', hideImmediately);
+      window.removeEventListener('blur', hideImmediately);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [antiCaptureRevealed]);
 
   useEffect(() => {
     gateInitializedRef.current = false;
@@ -957,6 +1055,17 @@ export function MailboxHome({
                 ? data.destructDurationSeconds
                 : null,
             expiresAt: toDateOrNull(data.expiresAt),
+            vibe:
+              data.vibe === 'celebration' || data.vibe === 'urgent'
+                ? data.vibe
+                : 'normal',
+            isEncrypted: Boolean(data.isEncrypted),
+            encryptedPayload: normalizeEncryptedPayload(data.encryptedPayload),
+            passwordHint:
+              typeof data.passwordHint === 'string' && data.passwordHint.trim()
+                ? data.passwordHint
+                : null,
+            antiCapture: Boolean(data.antiCapture),
             createdAt: toDateOrNull(data.createdAt),
           };
         });
@@ -1283,7 +1392,18 @@ export function MailboxHome({
       if (isTypingTarget || hasBlockingModal) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
 
-      if (e.key === 'c' || e.key === 'C') {
+      if (e.shiftKey && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        setPrivacyMode((prev) => {
+          const next = !prev;
+          setToastMessage(
+            next
+              ? 'Privacy Mode ON 👀 — Hover any row to peek'
+              : 'Privacy Mode OFF'
+          );
+          return next;
+        });
+      } else if (!e.shiftKey && (e.key === 'c' || e.key === 'C')) {
         e.preventDefault();
         setMobileSidebarOpen(false);
         setComposeOpen(true);
@@ -1406,11 +1526,19 @@ export function MailboxHome({
     }
     setActiveFolder(folder);
     setSelectedEmailId(null);
+    setDecryptedBody(null);
+    setUnlockPasswordInput('');
+    setDecryptError(null);
+    setAntiCaptureRevealed(false);
   };
 
   const handleLockVault = () => {
     setVaultUnlocked(false);
     setSelectedEmailId(null);
+    setDecryptedBody(null);
+    setUnlockPasswordInput('');
+    setDecryptError(null);
+    setAntiCaptureRevealed(false);
     if (activeFolder === 'vault') {
       setActiveFolder('inbox');
     }
@@ -1480,6 +1608,18 @@ export function MailboxHome({
     }
 
     setToastMessage('Notifications On 🔔');
+  };
+
+  const handleTogglePrivacyMode = () => {
+    setPrivacyMode((prev) => {
+      const next = !prev;
+      setToastMessage(
+        next
+          ? 'Privacy Mode ON 👀 — Hover any row to peek'
+          : 'Privacy Mode OFF'
+      );
+      return next;
+    });
   };
 
   const handleMoveEmailFolder = async (
@@ -1852,6 +1992,20 @@ export function MailboxHome({
   const handleOpenEmail = async (emailItem: DakBoxEmail) => {
     setSelectedEmailId(emailItem.id);
 
+    const isSentCopy =
+      emailItem.folder === 'sent' ||
+      (emailItem.folder === 'trash' && emailItem.previousFolder === 'sent');
+
+    if (
+      emailItem.vibe === 'celebration' &&
+      !isSentCopy &&
+      !emailItem.isRead &&
+      !hasCelebratedEmail(firebaseUser.uid, emailItem.id)
+    ) {
+      markEmailCelebrated(firebaseUser.uid, emailItem.id);
+      launchCelebrationConfetti();
+    }
+
     const shouldMarkRead = emailItem.folder === 'inbox' && !emailItem.isRead;
     const shouldStartDestructTimer =
       emailItem.folder === 'inbox' &&
@@ -2010,11 +2164,62 @@ export function MailboxHome({
     }
   };
 
+  const handleDecryptSelectedEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedEmail || decrypting) return;
+    const payload =
+      selectedEmail.encryptedPayload ||
+      selectedEmail.originalSnapshot?.encryptedPayload ||
+      null;
+    if (!payload) {
+      setDecryptError('Encrypted message payload is missing or corrupted.');
+      return;
+    }
+    if (!unlockPasswordInput) {
+      setDecryptError('Please enter the password to unlock this message.');
+      return;
+    }
+    setDecrypting(true);
+    setDecryptError(null);
+    try {
+      const plaintext = await decryptEmailBody(payload, unlockPasswordInput);
+      setDecryptedBody(plaintext);
+      setUnlockPasswordInput('');
+      setShowUnlockPassword(false);
+    } catch {
+      setDecryptError(
+        'Incorrect password or corrupted ciphertext. Please try again.'
+      );
+    } finally {
+      setDecrypting(false);
+    }
+  };
+
+  const handleLockEncryptedEmailAgain = () => {
+    setDecryptedBody(null);
+    setUnlockPasswordInput('');
+    setShowUnlockPassword(false);
+    setDecryptError(null);
+    setAntiCaptureRevealed(false);
+  };
+
   const handleStartEditEmail = (
     e: React.MouseEvent | null,
     emailItem: DakBoxEmail
   ) => {
     if (e) e.stopPropagation();
+    if (emailItem.senderUid !== firebaseUser.uid) {
+      setToastMessage('Only the sender can edit this message.');
+      return;
+    }
+    if (emailItem.isEncrypted) {
+      setToastMessage('Password-locked encrypted emails cannot be edited.');
+      return;
+    }
+    if (!emailItem.isRead) {
+      setToastMessage('Edit locked until recipient reads this email');
+      return;
+    }
     setEditingEmail(emailItem);
     setEditSubject(emailItem.subject);
     setEditBody(emailItem.body);
@@ -2085,6 +2290,21 @@ export function MailboxHome({
   const handleSaveEditedEmail = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingEmail || editSaving) return;
+
+    if (editingEmail.senderUid !== firebaseUser.uid) {
+      setEditError('Only the sender can edit this message.');
+      return;
+    }
+
+    if (editingEmail.isEncrypted) {
+      setEditError('Password-locked encrypted emails cannot be edited.');
+      return;
+    }
+
+    if (!editingEmail.isRead) {
+      setEditError('Edit locked until recipient reads this email');
+      return;
+    }
 
     const cleanSubject = editSubject.trim().slice(0, SUBJECT_MAX_LENGTH);
     const cleanBody = editBody.slice(0, BODY_MAX_LENGTH);
@@ -2486,7 +2706,11 @@ export function MailboxHome({
       ? `${emailItem.senderName} <${emailItem.senderEmail}>`
       : emailItem.senderEmail;
     const quotedHeader = `On ${formatFullTimestamp(emailItem.createdAt)}, ${senderLabel} wrote:`;
-    const quotedBody = emailItem.body.slice(0, 4500);
+    const quotedBody = emailItem.isEncrypted
+      ? ENCRYPTED_PLACEHOLDER_BODY
+      : emailItem.antiCapture
+        ? '[Protected Anti-Capture Message]'
+        : emailItem.body.slice(0, 4500);
     const quotedText = `${quotedHeader}\n${quotedBody}`.slice(0, 5000);
 
     return {
@@ -2810,6 +3034,7 @@ export function MailboxHome({
       originalSnapshot: proof.originalSnapshot,
       editHistory: proof.editHistory,
       destructDurationSeconds: replyDestructDurationSeconds,
+      vibe: replyVibe,
       createdAt: serverTimestamp(),
     });
 
@@ -2835,6 +3060,7 @@ export function MailboxHome({
       originalSnapshot: proof.originalSnapshot,
       editHistory: proof.editHistory,
       destructDurationSeconds: replyDestructDurationSeconds,
+      vibe: replyVibe,
       createdAt: serverTimestamp(),
     });
 
@@ -2857,6 +3083,7 @@ export function MailboxHome({
     setReplyBody('');
     setReplyFromEmail('');
     setReplyDestructDurationSeconds(null);
+    setReplyVibe('normal');
     clearReplyAttachments();
     setReplyOpen(false);
     setShowReplyQuotedPreview(false);
@@ -2869,6 +3096,10 @@ export function MailboxHome({
   const handleSignOut = async () => {
     setSigningOut(true);
     setVaultUnlocked(false);
+    setDecryptedBody(null);
+    setUnlockPasswordInput('');
+    setDecryptError(null);
+    setAntiCaptureRevealed(false);
     try {
       await signOut(auth);
     } finally {
@@ -3763,6 +3994,34 @@ export function MailboxHome({
 
             <button
               type="button"
+              onClick={handleTogglePrivacyMode}
+              aria-pressed={privacyMode}
+              aria-label={
+                privacyMode
+                  ? 'Disable Privacy Mode (Shift + P)'
+                  : 'Enable Privacy Mode (Shift + P)'
+              }
+              title={
+                privacyMode
+                  ? 'Privacy Mode ON (Shift + P) — Hover rows to peek'
+                  : 'Privacy Mode (Shift + P)'
+              }
+              className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-2.5 xl:px-3 py-2 text-xs font-medium shadow-2xs transition-all whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+                privacyMode
+                  ? 'border-indigo-300 dark:border-indigo-500/40 bg-indigo-50/90 dark:bg-indigo-500/15 text-indigo-800 dark:text-indigo-200 hover:bg-indigo-100/80 dark:hover:bg-indigo-500/25 ring-2 ring-indigo-500/15'
+                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700'
+              }`}
+            >
+              {privacyMode ? (
+                <EyeOff className="h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
+              ) : (
+                <Eye className="h-4 w-4 shrink-0" />
+              )}
+              <span className="hidden xl:inline">Privacy Mode</span>
+            </button>
+
+            <button
+              type="button"
               onClick={toggleTheme}
               aria-label={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
               title={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
@@ -3897,6 +4156,30 @@ export function MailboxHome({
                             : 'Notifications On'}
                         </span>
                       </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setUserMenuOpen(false);
+                        handleTogglePrivacyMode();
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white whitespace-nowrap"
+                    >
+                      <span className="flex items-center gap-2.5">
+                        {privacyMode ? (
+                          <EyeOff className="h-4 w-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                        ) : (
+                          <Eye className="h-4 w-4 text-slate-500 dark:text-slate-400 shrink-0" />
+                        )}
+                        <span>
+                          {privacyMode ? 'Privacy Mode ON 👀' : 'Privacy Mode'}
+                        </span>
+                      </span>
+                      <kbd className="rounded border border-slate-200 dark:border-slate-700 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+                        ⇧P
+                      </kbd>
                     </button>
                   </div>
 
@@ -4212,7 +4495,7 @@ export function MailboxHome({
 
             <div className="hidden lg:flex items-center justify-between gap-2 border-t border-slate-200/70 dark:border-slate-800/80 pt-2.5 text-[11px] text-slate-400 dark:text-slate-500">
               <span>Shortcuts</span>
-              <span className="font-mono">C Compose · / Search · Esc</span>
+              <span className="font-mono">C · / · ⇧P · Esc</span>
             </div>
           </div>
         </aside>
@@ -4353,16 +4636,52 @@ export function MailboxHome({
                           <>
                             {selectedEmail.senderUid === firebaseUser.uid && (
                               <>
-                                <button
-                                  type="button"
-                                  onClick={(e) =>
-                                    handleStartEditEmail(e, selectedEmail)
+                                <span
+                                  title={
+                                    selectedEmail.isEncrypted
+                                      ? 'Encrypted emails cannot be edited'
+                                      : selectedEmail.isRead
+                                        ? 'Edit sent email'
+                                        : 'Edit locked until recipient reads this email'
                                   }
-                                  className="hidden md:inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-1.5 text-sm font-medium text-slate-700 dark:text-slate-200 shadow-2xs transition-all hover:bg-slate-50 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white whitespace-nowrap shrink-0"
+                                  className="hidden md:inline-flex shrink-0"
                                 >
-                                  <Pencil className="h-3.5 w-3.5" />
-                                  <span>Edit</span>
-                                </button>
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      !selectedEmail.isRead ||
+                                      Boolean(selectedEmail.isEncrypted)
+                                    }
+                                    aria-disabled={
+                                      !selectedEmail.isRead ||
+                                      Boolean(selectedEmail.isEncrypted)
+                                    }
+                                    title={
+                                      selectedEmail.isEncrypted
+                                        ? 'Encrypted emails cannot be edited'
+                                        : selectedEmail.isRead
+                                          ? 'Edit sent email'
+                                          : 'Edit locked until recipient reads this email'
+                                    }
+                                    onClick={(e) =>
+                                      handleStartEditEmail(e, selectedEmail)
+                                    }
+                                    className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-sm font-medium shadow-2xs transition-all whitespace-nowrap shrink-0 ${
+                                      selectedEmail.isRead &&
+                                      !selectedEmail.isEncrypted
+                                        ? 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white'
+                                        : 'border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/70 text-slate-400 dark:text-slate-500 cursor-not-allowed opacity-65'
+                                    }`}
+                                  >
+                                    {selectedEmail.isRead &&
+                                    !selectedEmail.isEncrypted ? (
+                                      <Pencil className="h-3.5 w-3.5" />
+                                    ) : (
+                                      <Lock className="h-3.5 w-3.5" />
+                                    )}
+                                    <span>Edit</span>
+                                  </button>
+                                </span>
 
                                 <span
                                   title={
@@ -4526,16 +4845,52 @@ export function MailboxHome({
 
                         {selectedEmail.senderUid === firebaseUser.uid && (
                           <>
-                            <button
-                              type="button"
-                              onClick={(e) =>
-                                handleStartEditEmail(e, selectedEmail)
+                            <span
+                              title={
+                                selectedEmail.isEncrypted
+                                  ? 'Encrypted emails cannot be edited'
+                                  : selectedEmail.isRead
+                                    ? 'Edit sent email'
+                                    : 'Edit locked until recipient reads this email'
                               }
-                              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0"
+                              className="inline-flex shrink-0"
                             >
-                              <Pencil className="h-3.5 w-3.5" />
-                              <span>Edit</span>
-                            </button>
+                              <button
+                                type="button"
+                                disabled={
+                                  !selectedEmail.isRead ||
+                                  Boolean(selectedEmail.isEncrypted)
+                                }
+                                aria-disabled={
+                                  !selectedEmail.isRead ||
+                                  Boolean(selectedEmail.isEncrypted)
+                                }
+                                title={
+                                  selectedEmail.isEncrypted
+                                    ? 'Encrypted emails cannot be edited'
+                                    : selectedEmail.isRead
+                                      ? 'Edit sent email'
+                                      : 'Edit locked until recipient reads this email'
+                                }
+                                onClick={(e) =>
+                                  handleStartEditEmail(e, selectedEmail)
+                                }
+                                className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-3 py-1 text-xs font-medium whitespace-nowrap shrink-0 ${
+                                  selectedEmail.isRead &&
+                                  !selectedEmail.isEncrypted
+                                    ? 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200'
+                                    : 'border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/70 text-slate-400 dark:text-slate-500 cursor-not-allowed opacity-65'
+                                }`}
+                              >
+                                {selectedEmail.isRead &&
+                                !selectedEmail.isEncrypted ? (
+                                  <Pencil className="h-3.5 w-3.5" />
+                                ) : (
+                                  <Lock className="h-3.5 w-3.5" />
+                                )}
+                                <span>Edit</span>
+                              </button>
+                            </span>
 
                             <span
                               title={
@@ -4576,7 +4931,24 @@ export function MailboxHome({
                       </div>
                     )}
 
-                    <article className="flex-1 p-4 sm:p-8 space-y-5 sm:space-y-6">
+                    <article
+                      className={`group/reading flex-1 p-4 sm:p-8 space-y-5 sm:space-y-6 ${
+                        selectedEmail.vibe === 'urgent'
+                          ? 'border-l-4 border-l-red-500 dark:border-l-red-500/80'
+                          : ''
+                      }`}
+                    >
+                      {privacyMode && (
+                        <div className="flex items-center justify-between gap-2 rounded-xl border border-indigo-200/80 dark:border-indigo-500/30 bg-indigo-50/75 dark:bg-indigo-500/10 px-3.5 py-2 text-xs font-medium text-indigo-800 dark:text-indigo-200">
+                          <span className="flex items-center gap-2">
+                            <EyeOff className="h-3.5 w-3.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                            <span>
+                              Privacy Shield active — hover over this reading pane to unblur.
+                            </span>
+                          </span>
+                        </div>
+                      )}
+
                       {selectedEmail.folder === 'trash' && (
                         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-200/90 dark:border-rose-500/30 bg-rose-50/80 dark:bg-rose-500/10 px-4 py-2.5 text-xs font-medium text-rose-900 dark:text-rose-200">
                           <span className="flex items-center gap-2">
@@ -4629,9 +5001,42 @@ export function MailboxHome({
                       ) : null}
 
                       <div className="flex flex-wrap items-center gap-2.5">
-                        <h1 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100 [text-wrap:balance]">
+                        <h1
+                          className={`font-display text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100 [text-wrap:balance] ${
+                            privacyMode
+                              ? 'blur-sm transition duration-200 group-hover/reading:blur-none select-none group-hover/reading:select-auto'
+                              : 'transition duration-200'
+                          }`}
+                        >
                           {selectedEmail.subject || '(No subject)'}
                         </h1>
+                        {selectedEmail.vibe === 'urgent' && (
+                          <span className="inline-flex items-center gap-1 rounded-lg border border-red-300 dark:border-red-500/40 bg-red-50 dark:bg-red-500/15 px-2.5 py-1 text-xs font-bold tracking-wide text-red-700 dark:text-red-300 animate-pulse whitespace-nowrap">
+                            🚨 URGENT
+                          </span>
+                        )}
+                        {selectedEmail.isEncrypted && (
+                          <span className="inline-flex items-center gap-1 rounded-lg border border-emerald-300/90 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-500/15 px-2.5 py-1 text-xs font-semibold text-emerald-800 dark:text-emerald-200 whitespace-nowrap">
+                            🔐 Password-Locked
+                          </span>
+                        )}
+                        {selectedEmail.antiCapture && (
+                          <span className="inline-flex items-center gap-1 rounded-lg border border-indigo-300/90 dark:border-indigo-500/40 bg-indigo-50 dark:bg-indigo-500/15 px-2.5 py-1 text-xs font-semibold text-indigo-800 dark:text-indigo-200 whitespace-nowrap">
+                            🛡️ Anti-Capture
+                          </span>
+                        )}
+                        {selectedEmail.vibe === 'celebration' && (
+                          <div className="inline-flex items-center gap-2 rounded-lg border border-amber-300/90 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/15 px-2.5 py-1 text-xs font-semibold text-amber-800 dark:text-amber-200 whitespace-nowrap">
+                            <span>🎉 Celebration</span>
+                            <button
+                              type="button"
+                              onClick={() => launchCelebrationConfetti()}
+                              className="rounded-md bg-amber-200/80 dark:bg-amber-500/30 px-2 py-0.5 text-[11px] font-bold text-amber-950 dark:text-amber-100 transition-colors hover:bg-amber-300/80 dark:hover:bg-amber-500/45 cursor-pointer"
+                            >
+                              Replay 🎉
+                            </button>
+                          </div>
+                        )}
                         {selectedEmail.isEdited && (
                           <button
                             type="button"
@@ -4666,7 +5071,13 @@ export function MailboxHome({
                                 'D'
                             )}
                           </div>
-                          <div className="min-w-0 space-y-1">
+                          <div
+                            className={`min-w-0 space-y-1 ${
+                              privacyMode
+                                ? 'blur-sm transition duration-200 group-hover/reading:blur-none select-none group-hover/reading:select-auto'
+                                : 'transition duration-200'
+                            }`}
+                          >
                             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
                               <span className="font-semibold text-slate-900 dark:text-slate-100">
                                 {selectedEmail.senderName ||
@@ -4722,33 +5133,290 @@ export function MailboxHome({
                               </span>
                             )
                           )}
+
+                          {selectedEmail.senderUid === firebaseUser.uid &&
+                            !selectedEmail.isRead &&
+                            selectedEmail.folder !== 'trash' && (
+                              <span className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-100/90 dark:bg-slate-800/80 px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                                <Lock className="h-3 w-3 shrink-0 text-slate-500 dark:text-slate-400" />
+                                <span>
+                                  Edit locked until recipient reads this email
+                                </span>
+                              </span>
+                            )}
                         </div>
                       </div>
 
-                      {!isVerifiedSystemMail(selectedEmail) &&
-                        containsExternalLinks(selectedEmail.body) && (
-                          <div
-                            role="note"
-                            className="flex items-start gap-2.5 rounded-xl border border-amber-200/90 dark:border-amber-500/30 bg-amber-50/80 dark:bg-amber-500/10 px-4 py-2.5 text-xs font-medium text-amber-900 dark:text-amber-200"
-                          >
-                            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-                            <span>
-                              External links detected — be careful with external links from unknown senders.
-                            </span>
-                          </div>
-                        )}
+                      {(() => {
+                        const isLockedEncrypted =
+                          Boolean(selectedEmail.isEncrypted) &&
+                          decryptedBody === null;
+                        const activeMessageText = selectedEmail.isEncrypted
+                          ? decryptedBody
+                          : selectedEmail.body;
+                        const canCheckExternalLinks =
+                          activeMessageText !== null &&
+                          (!selectedEmail.antiCapture || antiCaptureRevealed);
+                        const viewerWatermarkText = `${
+                          userProfile?.dakboxEmail || emailAddress
+                        } • ${antiCaptureWatermarkTime}`;
 
-                      <div className="max-w-3xl text-[15px] leading-7 text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-words">
-                        {selectedEmail.body}
-                      </div>
+                        return (
+                          <>
+                            {!isVerifiedSystemMail(selectedEmail) &&
+                              canCheckExternalLinks &&
+                              containsExternalLinks(activeMessageText) && (
+                                <div
+                                  role="note"
+                                  className="flex items-start gap-2.5 rounded-xl border border-amber-200/90 dark:border-amber-500/30 bg-amber-50/80 dark:bg-amber-500/10 px-4 py-2.5 text-xs font-medium text-amber-900 dark:text-amber-200"
+                                >
+                                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                                  <span>
+                                    External links detected — be careful with
+                                    external links from unknown senders.
+                                  </span>
+                                </div>
+                              )}
+
+                            {isLockedEncrypted ? (
+                              <div className="max-w-2xl rounded-2xl border border-emerald-200 dark:border-emerald-500/35 bg-gradient-to-br from-emerald-50/90 via-white to-slate-50 dark:from-emerald-950/35 dark:via-slate-900 dark:to-slate-950 p-5 sm:p-7 shadow-sm space-y-4">
+                                <div className="flex items-start gap-3.5">
+                                  <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300">
+                                    <Lock className="h-5 w-5" />
+                                  </div>
+                                  <div className="min-w-0 space-y-1">
+                                    <h2 className="font-display text-base sm:text-lg font-bold text-slate-900 dark:text-slate-100">
+                                      Locked Envelope 🔐
+                                    </h2>
+                                    <p className="text-xs sm:text-sm leading-relaxed text-slate-600 dark:text-slate-400">
+                                      This message was encrypted locally in the
+                                      sender&apos;s browser with AES-256-GCM.
+                                      Enter the secret password to decrypt and
+                                      view it in memory.
+                                    </p>
+                                  </div>
+                                </div>
+
+                                {selectedEmail.passwordHint && (
+                                  <div className="rounded-xl border border-amber-200/90 dark:border-amber-500/30 bg-amber-50/80 dark:bg-amber-500/10 px-3.5 py-2 text-xs text-amber-900 dark:text-amber-200">
+                                    <span className="font-semibold">
+                                      Password Hint:
+                                    </span>{' '}
+                                    <span>{selectedEmail.passwordHint}</span>
+                                  </div>
+                                )}
+
+                                <form
+                                  onSubmit={handleDecryptSelectedEmail}
+                                  className="space-y-3"
+                                >
+                                  {decryptError && (
+                                    <div
+                                      role="alert"
+                                      className="flex items-start gap-2 rounded-xl border border-red-200 dark:border-red-500/35 bg-red-50 dark:bg-red-500/10 px-3.5 py-2.5 text-xs font-medium text-red-800 dark:text-red-300"
+                                    >
+                                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
+                                      <span>{decryptError}</span>
+                                    </div>
+                                  )}
+
+                                  <div className="flex flex-col sm:flex-row gap-2.5">
+                                    <div className="relative flex-1">
+                                      <input
+                                        type={
+                                          showUnlockPassword
+                                            ? 'text'
+                                            : 'password'
+                                        }
+                                        autoComplete="off"
+                                        disabled={decrypting}
+                                        value={unlockPasswordInput}
+                                        onChange={(e) => {
+                                          setUnlockPasswordInput(
+                                            e.target.value
+                                          );
+                                          if (decryptError)
+                                            setDecryptError(null);
+                                        }}
+                                        placeholder="Enter secret password to unlock..."
+                                        aria-label="Secret password to decrypt email"
+                                        className="block w-full min-h-[42px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pl-3.5 pr-10 py-2 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/15"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setShowUnlockPassword((prev) => !prev)
+                                        }
+                                        aria-label={
+                                          showUnlockPassword
+                                            ? 'Hide password'
+                                            : 'Show password'
+                                        }
+                                        className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                                      >
+                                        {showUnlockPassword ? (
+                                          <EyeOff className="h-4 w-4" />
+                                        ) : (
+                                          <Eye className="h-4 w-4" />
+                                        )}
+                                      </button>
+                                    </div>
+
+                                    <button
+                                      type="submit"
+                                      disabled={decrypting}
+                                      className="min-h-[42px] inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-5 py-2 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-emerald-700 disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+                                    >
+                                      {decrypting ? (
+                                        <>
+                                          <Loader2 className="h-4 w-4 animate-spin" />
+                                          <span>Decrypting...</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <LockOpen className="h-4 w-4" />
+                                          <span>Unlock Message</span>
+                                        </>
+                                      )}
+                                    </button>
+                                  </div>
+                                </form>
+                              </div>
+                            ) : (
+                              <div className="max-w-3xl space-y-3">
+                                {selectedEmail.isEncrypted && (
+                                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200/90 dark:border-emerald-500/30 bg-emerald-50/75 dark:bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-900 dark:text-emerald-200">
+                                    <span className="flex items-center gap-2 font-medium">
+                                      <LockOpen className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                                      <span>
+                                        Unlocked in browser memory only — never
+                                        saved back to the server.
+                                      </span>
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={handleLockEncryptedEmailAgain}
+                                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 dark:border-emerald-500/40 bg-white dark:bg-slate-900 px-2.5 py-1 text-xs font-semibold text-emerald-800 dark:text-emerald-200 transition-colors hover:bg-emerald-100 dark:hover:bg-emerald-500/20 cursor-pointer"
+                                    >
+                                      <Lock className="h-3.5 w-3.5" />
+                                      <span>Lock Again</span>
+                                    </button>
+                                  </div>
+                                )}
+
+                                {selectedEmail.antiCapture ? (
+                                  <div className="space-y-3">
+                                    <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-indigo-200/90 dark:border-indigo-500/35 bg-indigo-50/80 dark:bg-indigo-500/10 px-3.5 py-2.5">
+                                      <span className="flex items-center gap-2 text-xs font-medium text-indigo-900 dark:text-indigo-200">
+                                        <Shield className="h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                                        <span>
+                                          Anti-Capture Spotlight Mode active —
+                                          copying disabled &amp; viewer watermarked.
+                                        </span>
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onMouseDown={() =>
+                                          setAntiCaptureRevealed(true)
+                                        }
+                                        onMouseUp={() =>
+                                          setAntiCaptureRevealed(false)
+                                        }
+                                        onMouseLeave={() =>
+                                          setAntiCaptureRevealed(false)
+                                        }
+                                        onTouchStart={(e) => {
+                                          e.preventDefault();
+                                          setAntiCaptureRevealed(true);
+                                        }}
+                                        onTouchEnd={() =>
+                                          setAntiCaptureRevealed(false)
+                                        }
+                                        onTouchCancel={() =>
+                                          setAntiCaptureRevealed(false)
+                                        }
+                                        onContextMenu={(e) =>
+                                          e.preventDefault()
+                                        }
+                                        className={`inline-flex min-h-[38px] items-center gap-2 rounded-xl border px-3.5 py-1.5 text-xs sm:text-sm font-semibold transition-all select-none cursor-pointer ${
+                                          antiCaptureRevealed
+                                            ? 'border-indigo-500 bg-indigo-600 text-white shadow-sm'
+                                            : 'border-indigo-300 dark:border-indigo-500/40 bg-white dark:bg-slate-900 text-indigo-800 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/20'
+                                        }`}
+                                      >
+                                        <Eye className="h-4 w-4 shrink-0" />
+                                        <span>
+                                          {antiCaptureRevealed
+                                            ? 'Revealing... Release to Hide'
+                                            : 'Hold to Reveal Message 👁️'}
+                                        </span>
+                                      </button>
+                                    </div>
+
+                                    <div
+                                      onContextMenu={(e) => e.preventDefault()}
+                                      className="relative overflow-hidden rounded-2xl border border-indigo-200/80 dark:border-indigo-500/30 bg-slate-50/70 dark:bg-slate-950/70 p-4 sm:p-6 select-none"
+                                    >
+                                      {/* Repeating diagonal viewer identity watermark */}
+                                      <div
+                                        aria-hidden="true"
+                                        className="pointer-events-none select-none absolute -inset-12 z-10 flex flex-wrap items-center justify-center gap-x-10 gap-y-8 -rotate-12 opacity-[0.09] dark:opacity-[0.11]"
+                                      >
+                                        {Array.from({ length: 16 }).map(
+                                          (_, idx) => (
+                                            <span
+                                              key={idx}
+                                              className="font-mono text-[11px] font-bold tracking-wider text-slate-900 dark:text-slate-100 whitespace-nowrap"
+                                            >
+                                              {viewerWatermarkText}
+                                            </span>
+                                          )
+                                        )}
+                                      </div>
+
+                                      <div
+                                        className={`relative z-0 text-[15px] leading-7 text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-words select-none transition duration-150 ${
+                                          antiCaptureRevealed
+                                            ? 'blur-none'
+                                            : 'blur-md'
+                                        }`}
+                                      >
+                                        {activeMessageText}
+                                      </div>
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <div
+                                    className={`text-[15px] leading-7 text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-words ${
+                                      privacyMode
+                                        ? 'blur-sm transition duration-200 group-hover/reading:blur-none select-none group-hover/reading:select-auto'
+                                        : 'transition duration-200'
+                                    }`}
+                                  >
+                                    {activeMessageText}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </>
+                        );
+                      })()}
 
                       {selectedEmail.attachments &&
                         selectedEmail.attachments.length > 0 && (
-                          <EmailAttachmentsSection
-                            attachments={selectedEmail.attachments}
-                            hasProofHash={Boolean(selectedEmail.proofHash)}
-                            onImageClick={(img) => setLightboxImage(img)}
-                          />
+                          <div
+                            className={
+                              privacyMode
+                                ? 'blur-sm transition duration-200 group-hover/reading:blur-none'
+                                : 'transition duration-200'
+                            }
+                          >
+                            <EmailAttachmentsSection
+                              attachments={selectedEmail.attachments}
+                              hasProofHash={Boolean(selectedEmail.proofHash)}
+                              onImageClick={(img) => setLightboxImage(img)}
+                            />
+                          </div>
                         )}
 
                       {/* Emoji Reactions Bar & Active Reaction Pills */}
@@ -4900,7 +5568,13 @@ export function MailboxHome({
                           </button>
 
                           {showDetailQuotedText && (
-                            <blockquote className="mt-3 rounded-xl border border-slate-200/90 dark:border-slate-700 bg-slate-50/75 dark:bg-slate-950/60 p-4 text-xs leading-relaxed text-slate-600 dark:text-slate-400 whitespace-pre-wrap break-words">
+                            <blockquote
+                              className={`mt-3 rounded-xl border border-slate-200/90 dark:border-slate-700 bg-slate-50/75 dark:bg-slate-950/60 p-4 text-xs leading-relaxed text-slate-600 dark:text-slate-400 whitespace-pre-wrap break-words ${
+                                privacyMode
+                                  ? 'blur-sm transition duration-200 group-hover/reading:blur-none select-none group-hover/reading:select-auto'
+                                  : 'transition duration-200'
+                              }`}
+                            >
                               {selectedEmail.quotedText}
                             </blockquote>
                           )}
@@ -4994,6 +5668,7 @@ export function MailboxHome({
                                         setReplyOpen(false);
                                         setReplyFromEmail('');
                                         setReplyDestructDurationSeconds(null);
+                                        setReplyVibe('normal');
                                         clearReplyAttachments();
                                         setReplyError(null);
                                         setShowReplyEmojiPicker(false);
@@ -5034,6 +5709,47 @@ export function MailboxHome({
                                       placeholder={`Write your reply to ${meta.replyToName}...`}
                                       className="block w-full resize-y min-h-[130px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-3 text-sm leading-relaxed text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-100 dark:disabled:bg-slate-800"
                                     />
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                                      Vibe / Effect:
+                                    </span>
+                                    <div
+                                      role="radiogroup"
+                                      aria-label="Reply Vibe / Effect"
+                                      className="inline-flex flex-wrap items-center gap-1.5"
+                                    >
+                                      {EMAIL_VIBE_OPTIONS.map((option) => {
+                                        const active =
+                                          replyVibe === option.value;
+                                        const activeClasses =
+                                          option.value === 'celebration'
+                                            ? 'border-amber-300 dark:border-amber-500/50 bg-amber-50 dark:bg-amber-500/15 text-amber-900 dark:text-amber-200'
+                                            : option.value === 'urgent'
+                                              ? 'border-red-300 dark:border-red-500/50 bg-red-50 dark:bg-red-500/15 text-red-800 dark:text-red-200'
+                                              : 'border-blue-300 dark:border-blue-500/50 bg-blue-50 dark:bg-blue-500/15 text-blue-800 dark:text-blue-200';
+                                        return (
+                                          <button
+                                            key={option.value}
+                                            type="button"
+                                            role="radio"
+                                            aria-checked={active}
+                                            disabled={replySending}
+                                            onClick={() =>
+                                              setReplyVibe(option.value)
+                                            }
+                                            className={`min-h-[32px] rounded-lg border px-2.5 py-1 text-xs font-medium transition-all whitespace-nowrap ${
+                                              active
+                                                ? activeClasses
+                                                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                                            } disabled:opacity-50`}
+                                          >
+                                            {option.label}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
                                   </div>
 
                                   <AttachmentChipsList
@@ -5188,6 +5904,7 @@ export function MailboxHome({
                                         onClick={() => {
                                           setReplyOpen(false);
                                           setReplyDestructDurationSeconds(null);
+                                          setReplyVibe('normal');
                                           clearReplyAttachments();
                                           setReplyError(null);
                                           setShowReplyEmojiPicker(false);
@@ -5481,12 +6198,18 @@ export function MailboxHome({
                                 handleOpenEmail(emailItem);
                               }
                             }}
-                            className={`group flex items-start sm:items-center gap-3 px-4 sm:px-5 py-3.5 cursor-pointer transition-all duration-150 focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-blue-600 ${
+                            className={`group group/row flex items-start sm:items-center gap-3 px-4 sm:px-5 py-3.5 cursor-pointer transition-all duration-150 focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-blue-600 ${
+                              emailItem.vibe === 'urgent'
+                                ? 'border-l-4 border-l-red-500 dark:border-l-red-500'
+                                : ''
+                            } ${
                               isSelected
                                 ? 'bg-blue-50/80 dark:bg-blue-500/15 ring-1 ring-inset ring-blue-500/20 dark:ring-blue-400/25'
-                                : isUnread
-                                  ? 'bg-white dark:bg-slate-900 hover:bg-blue-50/40 dark:hover:bg-slate-800/70'
-                                  : 'bg-slate-50/45 dark:bg-slate-950/40 hover:bg-blue-50/40 dark:hover:bg-slate-800/70'
+                                : emailItem.vibe === 'urgent'
+                                  ? 'bg-red-50/35 dark:bg-red-950/20 hover:bg-red-50/65 dark:hover:bg-red-950/35'
+                                  : isUnread
+                                    ? 'bg-white dark:bg-slate-900 hover:bg-blue-50/40 dark:hover:bg-slate-800/70'
+                                    : 'bg-slate-50/45 dark:bg-slate-950/40 hover:bg-blue-50/40 dark:hover:bg-slate-800/70'
                             }`}
                           >
                             <button
@@ -5543,6 +6266,10 @@ export function MailboxHome({
                                       isUnread
                                         ? 'font-semibold text-slate-900 dark:text-white'
                                         : 'font-medium text-slate-700 dark:text-slate-300'
+                                    } ${
+                                      privacyMode
+                                        ? 'blur-sm transition duration-200 group-hover/row:blur-none group-focus-visible/row:blur-none select-none group-hover/row:select-auto'
+                                        : 'transition duration-200'
                                     }`}
                                   >
                                     {primaryParty}
@@ -5575,10 +6302,43 @@ export function MailboxHome({
                                       isUnread
                                         ? 'font-semibold text-slate-900 dark:text-slate-100'
                                         : 'font-normal text-slate-800 dark:text-slate-200'
+                                    } ${
+                                      privacyMode
+                                        ? 'blur-sm transition duration-200 group-hover/row:blur-none group-focus-visible/row:blur-none select-none group-hover/row:select-auto'
+                                        : 'transition duration-200'
                                     }`}
                                   >
                                     {emailItem.subject || '(No subject)'}
                                   </span>
+                                  {emailItem.vibe === 'urgent' && (
+                                    <span className="shrink-0 inline-flex items-center gap-1 rounded-md border border-red-300 dark:border-red-500/40 bg-red-50 dark:bg-red-500/15 px-1.5 py-0.5 text-[11px] font-bold tracking-wide text-red-700 dark:text-red-300 animate-pulse whitespace-nowrap">
+                                      🚨 URGENT
+                                    </span>
+                                  )}
+                                  {emailItem.vibe === 'celebration' && (
+                                    <span
+                                      title="Celebration email"
+                                      className="shrink-0 inline-flex items-center rounded-md border border-amber-200/90 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300 whitespace-nowrap"
+                                    >
+                                      🎉
+                                    </span>
+                                  )}
+                                  {emailItem.isEncrypted && (
+                                    <span
+                                      title="Password-locked AES-GCM encrypted email"
+                                      className="shrink-0 inline-flex items-center gap-1 rounded-md border border-emerald-200/90 dark:border-emerald-500/30 bg-emerald-50 dark:bg-emerald-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-emerald-800 dark:text-emerald-300 whitespace-nowrap"
+                                    >
+                                      🔐 Locked
+                                    </span>
+                                  )}
+                                  {emailItem.antiCapture && (
+                                    <span
+                                      title="Anti-Capture Spotlight Mode"
+                                      className="shrink-0 inline-flex items-center gap-1 rounded-md border border-indigo-200/90 dark:border-indigo-500/30 bg-indigo-50 dark:bg-indigo-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-indigo-800 dark:text-indigo-300 whitespace-nowrap"
+                                    >
+                                      🛡️
+                                    </span>
+                                  )}
                                   {isVerifiedSystemMail(emailItem) && (
                                     <span className="shrink-0 inline-flex items-center gap-1 rounded-md border border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-emerald-800 dark:text-emerald-300 whitespace-nowrap">
                                       <ShieldCheck className="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
@@ -5633,16 +6393,40 @@ export function MailboxHome({
                                       >
                                         —
                                       </span>
-                                      <span className="hidden sm:inline truncate text-sm font-normal text-slate-500 dark:text-slate-400">
-                                        {emailItem.body.replace(/\s+/g, ' ').trim()}
+                                      <span
+                                        className={`hidden sm:inline truncate text-sm font-normal text-slate-500 dark:text-slate-400 ${
+                                          privacyMode
+                                            ? 'blur-sm transition duration-200 group-hover/row:blur-none group-focus-visible/row:blur-none select-none group-hover/row:select-auto'
+                                            : 'transition duration-200'
+                                        }`}
+                                      >
+                                        {emailItem.isEncrypted
+                                          ? '🔐 Password-locked encrypted message'
+                                          : emailItem.antiCapture
+                                            ? '🛡️ Protected Anti-Capture message'
+                                            : emailItem.body
+                                                .replace(/\s+/g, ' ')
+                                                .trim()}
                                       </span>
                                     </>
                                   )}
                                 </div>
 
                                 {desktopSplitView && (
-                                  <p className="hidden lg:block truncate text-xs text-slate-500 dark:text-slate-400">
-                                    {emailItem.body.replace(/\s+/g, ' ').trim()}
+                                  <p
+                                    className={`hidden lg:block truncate text-xs text-slate-500 dark:text-slate-400 ${
+                                      privacyMode
+                                        ? 'blur-sm transition duration-200 group-hover/row:blur-none group-focus-visible/row:blur-none select-none group-hover/row:select-auto'
+                                        : 'transition duration-200'
+                                    }`}
+                                  >
+                                    {emailItem.isEncrypted
+                                      ? '🔐 Password-locked encrypted message'
+                                      : emailItem.antiCapture
+                                        ? '🛡️ Protected Anti-Capture message'
+                                        : emailItem.body
+                                            .replace(/\s+/g, ' ')
+                                            .trim()}
                                   </p>
                                 )}
 
@@ -5768,17 +6552,69 @@ export function MailboxHome({
                                     <div className="flex items-center gap-1">
                                       {canManageSent && (
                                         <>
-                                          <button
-                                            type="button"
-                                            onClick={(e) =>
-                                              handleStartEditEmail(e, emailItem)
+                                          <span
+                                            onClick={(e) => {
+                                              if (
+                                                !emailItem.isRead ||
+                                                emailItem.isEncrypted
+                                              ) {
+                                                e.stopPropagation();
+                                              }
+                                            }}
+                                            title={
+                                              emailItem.isEncrypted
+                                                ? 'Encrypted emails cannot be edited'
+                                                : emailItem.isRead
+                                                  ? 'Edit sent email'
+                                                  : 'Edit locked until recipient reads this email'
                                             }
-                                            title="Edit sent email"
-                                            aria-label="Edit sent email"
-                                            className="flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-500 dark:text-slate-400 transition-colors hover:border-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white"
+                                            className="inline-flex"
                                           >
-                                            <Pencil className="h-3.5 w-3.5" />
-                                          </button>
+                                            <button
+                                              type="button"
+                                              disabled={
+                                                !emailItem.isRead ||
+                                                Boolean(emailItem.isEncrypted)
+                                              }
+                                              aria-disabled={
+                                                !emailItem.isRead ||
+                                                Boolean(emailItem.isEncrypted)
+                                              }
+                                              onClick={(e) =>
+                                                handleStartEditEmail(
+                                                  e,
+                                                  emailItem
+                                                )
+                                              }
+                                              title={
+                                                emailItem.isEncrypted
+                                                  ? 'Encrypted emails cannot be edited'
+                                                  : emailItem.isRead
+                                                    ? 'Edit sent email'
+                                                    : 'Edit locked until recipient reads this email'
+                                              }
+                                              aria-label={
+                                                emailItem.isEncrypted
+                                                  ? 'Encrypted emails cannot be edited'
+                                                  : emailItem.isRead
+                                                    ? 'Edit sent email'
+                                                    : 'Edit locked until recipient reads this email'
+                                              }
+                                              className={`flex h-7 w-7 items-center justify-center rounded-lg border transition-colors ${
+                                                emailItem.isRead &&
+                                                !emailItem.isEncrypted
+                                                  ? 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-500 dark:text-slate-400 hover:border-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white'
+                                                  : 'border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/70 text-slate-400 dark:text-slate-500 cursor-not-allowed opacity-65'
+                                              }`}
+                                            >
+                                              {emailItem.isRead &&
+                                              !emailItem.isEncrypted ? (
+                                                <Pencil className="h-3.5 w-3.5" />
+                                              ) : (
+                                                <Lock className="h-3.5 w-3.5" />
+                                              )}
+                                            </button>
+                                          </span>
                                           <span
                                             onClick={(e) => {
                                               if (emailItem.isRead) {
@@ -6560,7 +7396,16 @@ export function MailboxHome({
                 </div>
 
                 {historyModalEmail.originalSnapshot ? (
-                  <div className="space-y-2">
+                  <div
+                    onContextMenu={
+                      historyModalEmail.antiCapture
+                        ? (e) => e.preventDefault()
+                        : undefined
+                    }
+                    className={`space-y-2 ${
+                      historyModalEmail.antiCapture ? 'select-none' : ''
+                    }`}
+                  >
                     <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                       {historyModalEmail.originalSnapshot.subject ||
                         '(No subject)'}
@@ -6672,7 +7517,16 @@ export function MailboxHome({
                 <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                   {historyModalEmail.subject || '(No subject)'}
                 </p>
-                <p className="text-sm leading-relaxed text-slate-700 dark:text-slate-300 whitespace-pre-wrap break-words">
+                <p
+                  onContextMenu={
+                    historyModalEmail.antiCapture
+                      ? (e) => e.preventDefault()
+                      : undefined
+                  }
+                  className={`text-sm leading-relaxed text-slate-700 dark:text-slate-300 whitespace-pre-wrap break-words ${
+                    historyModalEmail.antiCapture ? 'select-none' : ''
+                  }`}
+                >
                   {historyModalEmail.body}
                 </p>
               </section>

@@ -1,6 +1,16 @@
 export type EmailFolder = 'inbox' | 'sent' | 'trash' | 'vault';
 export type MailboxNavFolder = 'inbox' | 'starred' | 'sent' | 'vault' | 'trash';
 export type DestructDurationSeconds = 60 | 600 | 3600 | 86400;
+export type EmailVibe = 'normal' | 'celebration' | 'urgent';
+
+export const EMAIL_VIBE_OPTIONS: ReadonlyArray<{
+  value: EmailVibe;
+  label: string;
+}> = [
+  { value: 'normal', label: 'Normal' },
+  { value: 'celebration', label: '🎉 Celebration' },
+  { value: 'urgent', label: '🚨 Urgent' },
+];
 
 export const DESTRUCT_TIMER_OPTIONS: ReadonlyArray<{
   label: string;
@@ -28,11 +38,18 @@ export interface EmailSnapshotAttachment {
   url: string;
 }
 
+export interface EncryptedPayload {
+  ciphertext: string;
+  iv: string;
+  salt: string;
+}
+
 export interface EmailOriginalSnapshot {
   subject: string;
   body: string;
   sentAt: number;
   attachments?: EmailSnapshotAttachment[];
+  encryptedPayload?: EncryptedPayload;
 }
 
 export interface EmailEditHistoryEntry {
@@ -70,5 +87,10 @@ export interface DakBoxEmail {
   editHistory?: EmailEditHistoryEntry[];
   destructDurationSeconds?: DestructDurationSeconds | null;
   expiresAt?: Date | null;
+  vibe?: EmailVibe;
+  isEncrypted?: boolean;
+  encryptedPayload?: EncryptedPayload | null;
+  passwordHint?: string | null;
+  antiCapture?: boolean;
   createdAt: Date | null;
 }

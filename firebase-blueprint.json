@@ -249,6 +249,21 @@
           "type": "boolean",
           "description": "Whether the owner starred this message."
         },
+        "isPinned": {
+          "type": "boolean",
+          "description": "Whether the owner pinned this message."
+        },
+        "label": {
+          "type": "string",
+          "description": "Optional owner label assigned to this message.",
+          "minLength": 0,
+          "maxLength": 50
+        },
+        "deletedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Optional server timestamp when the message was moved to Trash."
+        },
         "type": {
           "type": "string",
           "description": "Message classification for closed-loop DakBox mail (system_verify is reserved and forbidden on client creates).",
@@ -318,6 +333,29 @@
           "type": "string",
           "format": "date-time",
           "description": "Optional expiration timestamp for self-destructing mail."
+        },
+        "vibe": {
+          "type": "string",
+          "description": "Optional message vibe or effect selected by the sender.",
+          "enum": ["normal", "celebration", "urgent"]
+        },
+        "isEncrypted": {
+          "type": "boolean",
+          "description": "True when the message body is encrypted client-side with AES-GCM and a user-chosen password."
+        },
+        "encryptedPayload": {
+          "type": "object",
+          "description": "Client-side AES-GCM encrypted payload ({ ciphertext, iv, salt }) stored when isEncrypted is true."
+        },
+        "passwordHint": {
+          "type": "string",
+          "description": "Optional plaintext hint for the sender's encryption password.",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "antiCapture": {
+          "type": "boolean",
+          "description": "True when Anti-Capture Spotlight Mode is enabled (watermark, select-none, hold-to-reveal)."
         },
         "createdAt": {
           "type": "string",

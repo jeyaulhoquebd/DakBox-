@@ -100,6 +100,21 @@ service cloud.firestore {
         && isValidCloudinaryUrl(att.url);
     }
 
+    function isValidEncryptedPayload(payload) {
+      return payload is map
+        && payload.keys().hasAll(['ciphertext', 'iv', 'salt'])
+        && payload.keys().hasOnly(['ciphertext', 'iv', 'salt'])
+        && payload.ciphertext is string
+        && payload.ciphertext.size() >= 1
+        && payload.ciphertext.size() <= 60000
+        && payload.iv is string
+        && payload.iv.size() >= 12
+        && payload.iv.size() <= 32
+        && payload.salt is string
+        && payload.salt.size() >= 16
+        && payload.salt.size() <= 48;
+    }
+
     function isValidUserDirectoryEntry(data, emailId) {
       return data.keys().hasAll(['uid', 'email', 'displayName'])
         && data.keys().hasOnly([
@@ -191,8 +206,11 @@ service cloud.firestore {
           'body',
           'folder',
           'previousFolder',
+          'deletedAt',
           'isRead',
           'isStarred',
+          'isPinned',
+          'label',
           'type',
           'linkedDocId',
           'replyToId',
@@ -207,6 +225,11 @@ service cloud.firestore {
           'editHistory',
           'destructDurationSeconds',
           'expiresAt',
+          'vibe',
+          'isEncrypted',
+          'encryptedPayload',
+          'passwordHint',
+          'antiCapture',
           'createdAt',
           'updatedAt'
         ])
@@ -228,8 +251,11 @@ service cloud.firestore {
         && (!('recipientName' in data) || (data.recipientName is string && data.recipientName.size() >= 1 && data.recipientName.size() <= 80))
         && (!('folder' in data) || (data.folder in ['inbox', 'sent', 'trash', 'vault']))
         && (!('previousFolder' in data) || data.previousFolder == null || (data.previousFolder in ['inbox', 'sent', 'vault']))
+        && (!('deletedAt' in data) || data.deletedAt == null || data.deletedAt is timestamp)
         && (!('isRead' in data) || data.isRead is bool)
         && (!('isStarred' in data) || data.isStarred is bool)
+        && (!('isPinned' in data) || data.isPinned is bool)
+        && (!('label' in data) || data.label == null || (data.label is string && data.label.size() <= 50))
         && (!('type' in data) || (data.type is string && (data.type == 'user_mail' || data.type == 'system_verify')))
         && (!('linkedDocId' in data) || (data.linkedDocId is string && data.linkedDocId.size() >= 1 && data.linkedDocId.size() <= 128))
         && (!('replyToId' in data) || (data.replyToId is string && data.replyToId.size() >= 1 && data.replyToId.size() <= 128))
@@ -242,7 +268,7 @@ service cloud.firestore {
         && (!('originalSnapshot' in data) || (
           data.originalSnapshot is map
           && data.originalSnapshot.keys().hasAll(['subject', 'body', 'sentAt'])
-          && data.originalSnapshot.keys().hasOnly(['subject', 'body', 'sentAt', 'attachments'])
+          && data.originalSnapshot.keys().hasOnly(['subject', 'body', 'sentAt', 'attachments', 'encryptedPayload'])
           && data.originalSnapshot.subject is string
           && data.originalSnapshot.subject.size() <= 200
           && data.originalSnapshot.body is string
@@ -250,6 +276,7 @@ service cloud.firestore {
           && data.originalSnapshot.body.size() <= 10000
           && data.originalSnapshot.sentAt is int
           && data.originalSnapshot.sentAt > 0
+          && (!('encryptedPayload' in data.originalSnapshot) || isValidEncryptedPayload(data.originalSnapshot.encryptedPayload))
           && (!('attachments' in data.originalSnapshot) || (
             data.originalSnapshot.attachments is list
             && data.originalSnapshot.attachments.size() <= 3
@@ -286,6 +313,21 @@ service cloud.firestore {
         ))
         && (!('destructDurationSeconds' in data) || data.destructDurationSeconds == null || (data.destructDurationSeconds is int && data.destructDurationSeconds in [60, 600, 3600, 86400]))
         && (!('expiresAt' in data) || data.expiresAt is timestamp)
+        && (!('vibe' in data) || (data.vibe is string && data.vibe in ['normal', 'celebration', 'urgent']))
+        && (!('isEncrypted' in data) || data.isEncrypted is bool)
+        && (!('encryptedPayload' in data) || isValidEncryptedPayload(data.encryptedPayload))
+        && (!('passwordHint' in data) || data.passwordHint == null || (data.passwordHint is string && data.passwordHint.size() <= 120))
+        && (!('antiCapture' in data) || data.antiCapture is bool)
+        && (
+          !('isEncrypted' in data)
+          || data.isEncrypted == false
+          || (
+            data.isEncrypted == true
+            && data.body == '[Encrypted Message]'
+            && ('encryptedPayload' in data)
+            && isValidEncryptedPayload(data.encryptedPayload)
+          )
+        )
         && (!('createdAt' in data) || data.createdAt is timestamp)
         && (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
@@ -440,6 +482,7 @@ service cloud.firestore {
         ));
 
       // Enforce immutability of originalSnapshot, proofHash, attachments, senderUid, recipientUid, senderEmail, ownerUid, type, createdAt
+      // Sender edits to subject/body/isEdited/editedAt/editHistory are strictly locked until recipient has read the email (existing().isRead == true)
       allow update: if isSignedIn()
         && isValidId(emailId)
         && resource != null
@@ -450,8 +493,27 @@ service cloud.firestore {
           'attachments',
           'senderUid',
           'recipientUid',
-          'senderEmail'
+          'senderEmail',
+          'vibe',
+          'isEncrypted',
+          'encryptedPayload',
+          'passwordHint',
+          'antiCapture'
         ])
+        && (
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'subject',
+            'body',
+            'isEdited',
+            'editedAt',
+            'editHistory'
+          ])
+          || (
+            existing().senderUid == request.auth.uid
+            && existing().isRead == true
+            && (!('isEncrypted' in existing()) || existing().isEncrypted != true)
+          )
+        )
         && incoming().ownerUid == existing().ownerUid
         && incoming().senderUid == existing().senderUid
         && (!('type' in existing()) ? (!('type' in incoming()) || incoming().type == 'user_mail') : ('type' in incoming() && incoming().type == existing().type))
@@ -463,17 +525,23 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'isRead',
               'isStarred',
+              'isPinned',
+              'label',
               'folder',
               'previousFolder',
+              'deletedAt',
               'updatedAt',
               'readAt',
               'reactions',
               'expiresAt'
             ])
             && (!('previousFolder' in incoming()) || incoming().previousFolder == null || (incoming().folder == 'trash' && incoming().previousFolder in ['inbox', 'sent', 'vault']))
+            && (!('deletedAt' in incoming()) || incoming().deletedAt == null || incoming().deletedAt == request.time)
             && (!('readAt' in incoming()) || (('readAt' in existing()) && incoming().readAt == existing().readAt) || incoming().readAt == request.time)
             && (!incoming().diff(existing()).affectedKeys().hasAny(['expiresAt']) || (existing().recipientUid == request.auth.uid && 'destructDurationSeconds' in existing() && existing().destructDurationSeconds != null && !('expiresAt' in existing()))))
           || (existing().senderUid == request.auth.uid
+            && existing().isRead == true
+            && (!('isEncrypted' in existing()) || existing().isEncrypted != true)
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'subject',
               'body',

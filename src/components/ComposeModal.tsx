@@ -8,13 +8,15 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import EmojiPicker, { EmojiClickData, Theme } from 'emoji-picker-react';
-import { AlertCircle, ChevronDown, Hourglass, Loader2, Send, Smile, Trash2, X } from 'lucide-react';
+import { AlertCircle, ChevronDown, Eye, EyeOff, Hourglass, Loader2, Lock, Send, Shield, Smile, Trash2, X } from 'lucide-react';
 import { db } from '../firebase.js';
 import { useDakBoxTheme } from '../contexts/ThemeContext';
 import {
   DESTRUCT_TIMER_OPTIONS,
   DestructDurationSeconds,
+  EMAIL_VIBE_OPTIONS,
   EmailAttachment,
+  EmailVibe,
 } from '../types/email';
 import {
   isSupportedImageFile,
@@ -35,6 +37,10 @@ import {
   validateUsername,
 } from '../utils/dakboxAuth';
 import {
+  ENCRYPTED_PLACEHOLDER_BODY,
+  encryptEmailBody,
+} from '../utils/emailCrypto';
+import {
   handleFirestoreError,
   isPermissionError,
   OperationType,
@@ -49,6 +55,7 @@ export interface SentEmailPayload {
   subject: string;
   body: string;
   destructDurationSeconds: DestructDurationSeconds | null;
+  vibe: EmailVibe;
 }
 
 interface ComposeModalProps {
@@ -68,12 +75,17 @@ interface ComposeDraft {
   subject: string;
   body: string;
   destructDurationSeconds: DestructDurationSeconds | null;
+  vibe?: EmailVibe;
+  isEncrypted?: boolean;
+  passwordHint?: string;
+  antiCapture?: boolean;
   attachments?: EmailAttachment[];
   updatedAt: number;
 }
 
 const SUBJECT_MAX_LENGTH = 200;
 const BODY_MAX_LENGTH = 10000;
+const PASSWORD_HINT_MAX_LENGTH = 120;
 
 function getDraftStorageKey(uid: string): string {
   return `dakbox_compose_draft_${uid}`;
@@ -83,6 +95,10 @@ function isValidDestructDuration(
   value: unknown
 ): value is DestructDurationSeconds {
   return value === 60 || value === 600 || value === 3600 || value === 86400;
+}
+
+function isValidEmailVibe(value: unknown): value is EmailVibe {
+  return value === 'normal' || value === 'celebration' || value === 'urgent';
 }
 
 function isValidDraftAttachment(item: unknown): item is EmailAttachment {
@@ -120,6 +136,13 @@ function readStoredDraft(uid: string): ComposeDraft | null {
       )
         ? parsed.destructDurationSeconds
         : null,
+      vibe: isValidEmailVibe(parsed.vibe) ? parsed.vibe : 'normal',
+      isEncrypted: Boolean(parsed.isEncrypted),
+      passwordHint:
+        typeof parsed.passwordHint === 'string'
+          ? parsed.passwordHint.slice(0, PASSWORD_HINT_MAX_LENGTH)
+          : '',
+      antiCapture: Boolean(parsed.antiCapture),
       attachments: parsedAttachments,
       updatedAt:
         typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
@@ -174,6 +197,12 @@ export function ComposeModal({
   const [body, setBody] = useState('');
   const [destructDurationSeconds, setDestructDurationSeconds] =
     useState<DestructDurationSeconds | null>(null);
+  const [vibe, setVibe] = useState<EmailVibe>('normal');
+  const [isEncrypted, setIsEncrypted] = useState(false);
+  const [secretPassword, setSecretPassword] = useState('');
+  const [showSecretPassword, setShowSecretPassword] = useState(false);
+  const [passwordHint, setPasswordHint] = useState('');
+  const [antiCapture, setAntiCapture] = useState(false);
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [sending, setSending] = useState(false);
@@ -204,6 +233,12 @@ export function ComposeModal({
       setSubject(saved.subject);
       setBody(saved.body);
       setDestructDurationSeconds(saved.destructDurationSeconds);
+      setVibe(saved.vibe ?? 'normal');
+      setIsEncrypted(Boolean(saved.isEncrypted));
+      setSecretPassword('');
+      setShowSecretPassword(false);
+      setPasswordHint(saved.passwordHint ?? '');
+      setAntiCapture(Boolean(saved.antiCapture));
       const savedPending = (saved.attachments ?? []).map(
         pendingFromCompletedAttachment
       );
@@ -222,6 +257,12 @@ export function ComposeModal({
       setSubject('');
       setBody('');
       setDestructDurationSeconds(null);
+      setVibe('normal');
+      setIsEncrypted(false);
+      setSecretPassword('');
+      setShowSecretPassword(false);
+      setPasswordHint('');
+      setAntiCapture(false);
       setAttachments([]);
       onDraftChange?.(false);
     }
@@ -254,6 +295,10 @@ export function ComposeModal({
         subject,
         body,
         destructDurationSeconds,
+        vibe,
+        isEncrypted,
+        passwordHint: passwordHint.slice(0, PASSWORD_HINT_MAX_LENGTH),
+        antiCapture,
         attachments: completedAttachments,
         updatedAt: Date.now(),
       };
@@ -272,6 +317,10 @@ export function ComposeModal({
     subject,
     body,
     destructDurationSeconds,
+    vibe,
+    isEncrypted,
+    passwordHint,
+    antiCapture,
     attachments,
     onDraftChange,
   ]);
@@ -504,6 +553,12 @@ export function ComposeModal({
     setBody('');
     setFromEmail(primaryEmail);
     setDestructDurationSeconds(null);
+    setVibe('normal');
+    setIsEncrypted(false);
+    setSecretPassword('');
+    setShowSecretPassword(false);
+    setPasswordHint('');
+    setAntiCapture(false);
     attachments.forEach((item) => {
       if (item.previewUrl && item.previewUrl.startsWith('blob:')) {
         URL.revokeObjectURL(item.previewUrl);
@@ -557,6 +612,11 @@ export function ComposeModal({
       return;
     }
 
+    if (isEncrypted && !secretPassword) {
+      setError('Please enter a Secret Password to lock this email.');
+      return;
+    }
+
     const cleanLocal = normalizeUsernameInput(trimmedRecipient);
     const recipientEmail = trimmedRecipient.includes('@')
       ? trimmedRecipient
@@ -564,6 +624,9 @@ export function ComposeModal({
 
     const cleanSubject = subject.trim().slice(0, SUBJECT_MAX_LENGTH);
     const cleanBody = body.slice(0, BODY_MAX_LENGTH);
+    const cleanPasswordHint = passwordHint
+      .trim()
+      .slice(0, PASSWORD_HINT_MAX_LENGTH);
 
     setSending(true);
     setShowEmojiPicker(false);
@@ -631,14 +694,47 @@ export function ComposeModal({
       .filter((item) => item.status === 'done' && item.attachment)
       .map((item) => item.attachment!);
 
+    let bodyForStorage = cleanBody;
+    let encryptedFields: {
+      isEncrypted: boolean;
+      encryptedPayload?: { ciphertext: string; iv: string; salt: string };
+      passwordHint?: string;
+    } = {
+      isEncrypted: false,
+    };
+
+    if (isEncrypted) {
+      try {
+        const encryptedPayload = await encryptEmailBody(
+          cleanBody,
+          secretPassword
+        );
+        bodyForStorage = ENCRYPTED_PLACEHOLDER_BODY;
+        encryptedFields = {
+          isEncrypted: true,
+          encryptedPayload,
+          ...(cleanPasswordHint ? { passwordHint: cleanPasswordHint } : {}),
+        };
+      } catch {
+        setError(
+          'Unable to encrypt this message in your browser. Please verify Web Crypto support and try again.'
+        );
+        setSending(false);
+        return;
+      }
+    }
+
     let proof;
     try {
       proof = await generateEmailProof({
         senderEmail,
         recipientEmail,
         subject: cleanSubject,
-        body: cleanBody,
+        body: bodyForStorage,
         attachments: completedAttachments,
+        ...(encryptedFields.encryptedPayload
+          ? { encryptedPayload: encryptedFields.encryptedPayload }
+          : {}),
       });
     } catch {
       setError('Unable to generate cryptographic proof for this message.');
@@ -665,7 +761,7 @@ export function ComposeModal({
       recipientEmail,
       recipientName: effectiveRecipientName,
       subject: cleanSubject,
-      body: cleanBody,
+      body: bodyForStorage,
       ...attachmentFields,
       isRead: false,
       isStarred: false,
@@ -674,6 +770,9 @@ export function ComposeModal({
       originalSnapshot: proof.originalSnapshot,
       editHistory: proof.editHistory,
       destructDurationSeconds,
+      vibe,
+      antiCapture,
+      ...encryptedFields,
       createdAt: serverTimestamp(),
     });
 
@@ -688,7 +787,7 @@ export function ComposeModal({
       recipientEmail,
       recipientName: effectiveRecipientName,
       subject: cleanSubject,
-      body: cleanBody,
+      body: bodyForStorage,
       ...attachmentFields,
       isRead: false,
       isStarred: false,
@@ -697,6 +796,9 @@ export function ComposeModal({
       originalSnapshot: proof.originalSnapshot,
       editHistory: proof.editHistory,
       destructDurationSeconds,
+      vibe,
+      antiCapture,
+      ...encryptedFields,
       createdAt: serverTimestamp(),
     });
 
@@ -723,8 +825,9 @@ export function ComposeModal({
       recipientEmail,
       recipientName: effectiveRecipientName,
       subject: cleanSubject,
-      body: cleanBody,
+      body: bodyForStorage,
       destructDurationSeconds,
+      vibe,
     });
 
     removeStoredDraft(currentUser.uid);
@@ -734,6 +837,12 @@ export function ComposeModal({
     setBody('');
     setFromEmail(primaryEmail);
     setDestructDurationSeconds(null);
+    setVibe('normal');
+    setIsEncrypted(false);
+    setSecretPassword('');
+    setShowSecretPassword(false);
+    setPasswordHint('');
+    setAntiCapture(false);
     attachments.forEach((item) => {
       if (item.previewUrl && item.previewUrl.startsWith('blob:')) {
         URL.revokeObjectURL(item.previewUrl);
@@ -895,6 +1004,44 @@ export function ComposeModal({
             </div>
 
             <div>
+              <span className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                Vibe / Effect
+              </span>
+              <div
+                role="radiogroup"
+                aria-label="Vibe / Effect"
+                className="mt-1.5 grid grid-cols-3 gap-2"
+              >
+                {EMAIL_VIBE_OPTIONS.map((option) => {
+                  const active = vibe === option.value;
+                  const activeClasses =
+                    option.value === 'celebration'
+                      ? 'border-amber-300 dark:border-amber-500/50 bg-amber-50 dark:bg-amber-500/15 text-amber-900 dark:text-amber-200 ring-2 ring-amber-400/20'
+                      : option.value === 'urgent'
+                        ? 'border-red-300 dark:border-red-500/50 bg-red-50 dark:bg-red-500/15 text-red-800 dark:text-red-200 ring-2 ring-red-500/20'
+                        : 'border-blue-300 dark:border-blue-500/50 bg-blue-50 dark:bg-blue-500/15 text-blue-800 dark:text-blue-200 ring-2 ring-blue-500/20';
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      disabled={sending}
+                      onClick={() => setVibe(option.value)}
+                      className={`min-h-[38px] rounded-xl border px-2.5 sm:px-3 py-1.5 text-xs sm:text-sm font-medium transition-all flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                        active
+                          ? activeClasses
+                          : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                      } disabled:opacity-50`}
+                    >
+                      {option.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div>
               <div className="flex items-center justify-between">
                 <label
                   htmlFor="compose-body"
@@ -933,6 +1080,150 @@ export function ComposeModal({
               disabled={sending}
               onRemove={handleRemoveAttachment}
             />
+
+            {/* Advanced Privacy & Encryption Controls */}
+            <div className="space-y-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={isEncrypted}
+                  disabled={sending}
+                  onClick={() => {
+                    setIsEncrypted((prev) => {
+                      const next = !prev;
+                      if (!next) {
+                        setSecretPassword('');
+                        setShowSecretPassword(false);
+                      }
+                      return next;
+                    });
+                    if (error) setError(null);
+                  }}
+                  className={`flex items-center justify-between gap-2.5 rounded-xl border px-3 py-2.5 text-left transition-colors ${
+                    isEncrypted
+                      ? 'border-emerald-300 dark:border-emerald-500/50 bg-emerald-50 dark:bg-emerald-500/15 text-emerald-900 dark:text-emerald-200'
+                      : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  } disabled:opacity-50`}
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <Lock className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    <span className="text-xs font-semibold truncate">
+                      🔒 Lock this email with a Password
+                    </span>
+                  </span>
+                  <span
+                    className={`inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors ${
+                      isEncrypted
+                        ? 'bg-emerald-600 justify-end'
+                        : 'bg-slate-300 dark:bg-slate-700 justify-start'
+                    }`}
+                  >
+                    <span className="h-4 w-4 rounded-full bg-white shadow-xs" />
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={antiCapture}
+                  disabled={sending}
+                  onClick={() => setAntiCapture((prev) => !prev)}
+                  className={`flex items-center justify-between gap-2.5 rounded-xl border px-3 py-2.5 text-left transition-colors ${
+                    antiCapture
+                      ? 'border-indigo-300 dark:border-indigo-500/50 bg-indigo-50 dark:bg-indigo-500/15 text-indigo-900 dark:text-indigo-200'
+                      : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  } disabled:opacity-50`}
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <Shield className="h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                    <span className="text-xs font-semibold truncate">
+                      🛡️ Anti-Capture Spotlight Mode
+                    </span>
+                  </span>
+                  <span
+                    className={`inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors ${
+                      antiCapture
+                        ? 'bg-indigo-600 justify-end'
+                        : 'bg-slate-300 dark:bg-slate-700 justify-start'
+                    }`}
+                  >
+                    <span className="h-4 w-4 rounded-full bg-white shadow-xs" />
+                  </span>
+                </button>
+              </div>
+
+              {isEncrypted && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 border-t border-slate-200/80 dark:border-slate-800">
+                  <div>
+                    <label
+                      htmlFor="compose-secret-password"
+                      className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                    >
+                      Secret Password <span className="text-red-500">*</span>
+                    </label>
+                    <div className="relative mt-1">
+                      <input
+                        id="compose-secret-password"
+                        type={showSecretPassword ? 'text' : 'password'}
+                        autoComplete="new-password"
+                        disabled={sending}
+                        value={secretPassword}
+                        onChange={(e) => {
+                          setSecretPassword(e.target.value);
+                          if (error) setError(null);
+                        }}
+                        placeholder="Enter unlock password"
+                        className="block w-full min-h-[38px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pl-3 pr-9 py-1.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/15"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowSecretPassword((prev) => !prev)}
+                        aria-label={
+                          showSecretPassword
+                            ? 'Hide secret password'
+                            : 'Show secret password'
+                        }
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                      >
+                        {showSecretPassword ? (
+                          <EyeOff className="h-4 w-4" />
+                        ) : (
+                          <Eye className="h-4 w-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="compose-password-hint"
+                      className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                    >
+                      Password Hint (optional)
+                    </label>
+                    <input
+                      id="compose-password-hint"
+                      type="text"
+                      maxLength={PASSWORD_HINT_MAX_LENGTH}
+                      disabled={sending}
+                      value={passwordHint}
+                      onChange={(e) => setPasswordHint(e.target.value)}
+                      placeholder="e.g., Our project codename"
+                      className="mt-1 block w-full min-h-[38px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/15"
+                    />
+                  </div>
+                  <p className="sm:col-span-2 text-[11px] leading-relaxed text-emerald-800 dark:text-emerald-300">
+                    Encrypted locally in your browser with AES-256-GCM (PBKDF2) before sending. Only someone with the password can decrypt the message body.
+                  </p>
+                </div>
+              )}
+
+              {antiCapture && (
+                <p className="text-[11px] leading-relaxed text-indigo-800 dark:text-indigo-300">
+                  Anti-Capture Spotlight disables text selection & right-click, stamps a live viewer watermark, and requires pressing &amp; holding to reveal the message.
+                </p>
+              )}
+            </div>
           </div>
 
           {/* Emoji Picker Popover */}

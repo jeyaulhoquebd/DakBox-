@@ -653,6 +653,7 @@ export async function generateEmailProof(params: {
   body: string;
   sentAt?: number;
   attachments?: Array<{ name: string; url: string }>;
+  encryptedPayload?: { ciphertext: string; iv: string; salt: string };
 }): Promise<{
   proofHash: string;
   originalSnapshot: {
@@ -660,6 +661,7 @@ export async function generateEmailProof(params: {
     body: string;
     sentAt: number;
     attachments?: Array<{ name: string; url: string }>;
+    encryptedPayload?: { ciphertext: string; iv: string; salt: string };
   };
   editHistory: [];
 }> {
@@ -671,10 +673,20 @@ export async function generateEmailProof(params: {
           url: att.url,
         }))
       : undefined;
+  const snapshotEncryptedPayload = params.encryptedPayload
+    ? {
+        ciphertext: params.encryptedPayload.ciphertext,
+        iv: params.encryptedPayload.iv,
+        salt: params.encryptedPayload.salt,
+      }
+    : undefined;
   const attachmentSignature = snapshotAttachments
     ? JSON.stringify(snapshotAttachments)
     : '';
-  const payload = `${params.senderEmail}${params.recipientEmail}${params.subject}${params.body}${sentAt}${attachmentSignature}`;
+  const encryptedSignature = snapshotEncryptedPayload
+    ? JSON.stringify(snapshotEncryptedPayload)
+    : '';
+  const payload = `${params.senderEmail}${params.recipientEmail}${params.subject}${params.body}${sentAt}${attachmentSignature}${encryptedSignature}`;
   if (typeof window === 'undefined' || !window.crypto?.subtle) {
     throw new Error(
       'Web Crypto API is unavailable in this browser to generate a tamper-proof message signature.'
@@ -695,6 +707,9 @@ export async function generateEmailProof(params: {
       body: params.body,
       sentAt,
       ...(snapshotAttachments ? { attachments: snapshotAttachments } : {}),
+      ...(snapshotEncryptedPayload
+        ? { encryptedPayload: snapshotEncryptedPayload }
+        : {}),
     },
     editHistory: [],
   };
