@@ -8,12 +8,19 @@ import { DakBoxLogo } from './components/DakBoxLogo';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { MailboxHome } from './components/MailboxHome';
 import { ThemeProvider } from './contexts/ThemeContext';
+import {
+  clearUrlToParam,
+  parseComposeToFromUrl,
+  peekPendingComposeTo,
+  storePendingComposeTo,
+} from './utils/composeDeepLink';
 import { UserDirectoryEntry } from './utils/dakboxAuth';
 import {
   handleFirestoreError,
   isPermissionError,
   OperationType,
 } from './utils/firestoreErrors';
+import { upsertSavedAccount } from './utils/savedAccounts';
 
 function DakBoxShell() {
   const [authReady, setAuthReady] = useState(false);
@@ -24,11 +31,31 @@ function DakBoxShell() {
     useState<UserDirectoryEntry | null>(null);
   const [profileLoading, setProfileLoading] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [prefillLoginEmail, setPrefillLoginEmail] = useState<string | null>(
+    null
+  );
+  const [pendingComposeTo, setPendingComposeTo] = useState<string | null>(() => {
+    const fromUrl = parseComposeToFromUrl();
+    if (fromUrl) {
+      storePendingComposeTo(fromUrl);
+      return fromUrl;
+    }
+    return peekPendingComposeTo();
+  });
   const [fatalError, setFatalError] = useState<Error | null>(null);
 
   if (fatalError) {
     throw fatalError;
   }
+
+  useEffect(() => {
+    const fromUrl = parseComposeToFromUrl();
+    if (fromUrl) {
+      storePendingComposeTo(fromUrl);
+      setPendingComposeTo(fromUrl);
+      clearUrlToParam();
+    }
+  }, []);
 
   const loadDirectoryProfile = async (currentUser: User) => {
     setProfileLoading(true);
@@ -79,7 +106,15 @@ function DakBoxShell() {
     try {
       const snap = await getDoc(doc(db, 'user_directory', resolvedDakboxEmail));
       if (snap.exists()) {
-        setDirectoryProfile(snap.data() as UserDirectoryEntry);
+        const entry = snap.data() as UserDirectoryEntry;
+        setDirectoryProfile(entry);
+        upsertSavedAccount({
+          dakboxEmail: entry.email || resolvedDakboxEmail,
+          displayName: entry.displayName || resolvedDakboxEmail,
+          avatarUrl: entry.avatarUrl ?? null,
+          avatarColor: entry.avatarColor ?? null,
+          avatarEmoji: entry.avatarEmoji ?? null,
+        });
       } else {
         setDirectoryProfile(null);
       }
@@ -103,6 +138,7 @@ function DakBoxShell() {
 
       if (nextUser) {
         setAuthNotice(null);
+        setPrefillLoginEmail(null);
         if (!registrationHoldRef.current) {
           void loadDirectoryProfile(nextUser);
         }
@@ -131,7 +167,10 @@ function DakBoxShell() {
     return (
       <AuthPage
         authNotice={authNotice}
+        initialLoginEmail={prefillLoginEmail}
+        pendingComposeTo={pendingComposeTo}
         onDismissAuthNotice={() => setAuthNotice(null)}
+        onClearInitialLoginEmail={() => setPrefillLoginEmail(null)}
         onRegistrationStart={() => {
           registrationHoldRef.current = true;
           setRegistrationHold(true);
@@ -156,8 +195,13 @@ function DakBoxShell() {
       firebaseUser={user}
       directoryProfile={directoryProfile}
       profileLoading={profileLoading}
+      pendingComposeTo={pendingComposeTo}
+      onPendingComposeHandled={() => setPendingComposeTo(null)}
       onProfileUpdated={(updated) => setDirectoryProfile(updated)}
-      onSignedOutWithNotice={(message) => setAuthNotice(message)}
+      onSignedOutWithNotice={(message, nextLoginEmail) => {
+        setAuthNotice(message);
+        setPrefillLoginEmail(nextLoginEmail ?? null);
+      }}
     />
   );
 }

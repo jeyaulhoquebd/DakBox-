@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   EmailAuthProvider,
   reauthenticateWithCredential,
@@ -84,23 +84,30 @@ import {
   EmailEditHistoryEntry,
   EmailOriginalSnapshot,
   EmailSnapshotAttachment,
+  EmailSnapshotVoiceNote,
   EmailVibe,
+  EmailVoiceNote,
   EncryptedPayload,
   MailboxNavFolder,
 } from '../types/email';
 import {
+  AVAILABILITY_STATUS_OPTIONS,
+  AvailabilityStatus,
   BRUTE_FORCE_COOLDOWN_MS,
   BRUTE_FORCE_MAX_ATTEMPTS,
   buildDakBoxEmail,
+  buildTypingPairId,
   containsExternalLinks,
   DAKBOX_DOMAIN,
   DISPLAY_NAME_MAX_LENGTH,
   generateEmailProof,
   generateRandomAliasLocalPart,
+  getAvailabilityStatusOption,
   hashVaultPin,
   isReservedDakBoxEmail,
   isVerifiedSystemMail,
   mapFirebaseAuthError,
+  normalizeAvailabilityStatus,
   normalizeRecoveryGmail,
   normalizeUsernameInput,
   RECOVERY_GMAIL_MAX_LENGTH,
@@ -154,13 +161,38 @@ import {
   decryptEmailBody,
   ENCRYPTED_PLACEHOLDER_BODY,
 } from '../utils/emailCrypto';
+import { uploadVoiceNoteToCloudinary } from '../utils/voiceNotes';
+import {
+  useVoiceRecorder,
+  VoiceNoteComposerPanel,
+  VoiceNotePlayer,
+  VoiceNoteTriggerButton,
+} from './VoiceNoteControls';
+import { UserAvatar } from './UserAvatar';
+import { UserHoverCard } from './UserHoverCard';
+import {
+  CapsLockWarningBadge,
+  useCapsLockMonitor,
+} from './CapsLockWarning';
+import {
+  clearUrlToParam,
+  consumePendingComposeTo,
+} from '../utils/composeDeepLink';
+import {
+  getSavedAccounts,
+  removeSavedAccount,
+  SavedAccountMetadata,
+  upsertSavedAccount,
+} from '../utils/savedAccounts';
 
 interface MailboxHomeProps {
   firebaseUser: FirebaseUser;
   directoryProfile: UserDirectoryEntry | null;
   profileLoading: boolean;
+  pendingComposeTo?: string | null;
+  onPendingComposeHandled?: () => void;
   onProfileUpdated: (profile: UserDirectoryEntry) => void;
-  onSignedOutWithNotice?: (message: string) => void;
+  onSignedOutWithNotice?: (message: string, prefillEmail?: string | null) => void;
 }
 
 function formatEmailTimestamp(date: Date | null): string {
@@ -204,35 +236,6 @@ function toDateOrNull(value: unknown): Date | null {
   }
   if (value instanceof Date) return value;
   return null;
-}
-
-const AVATAR_PALETTES = [
-  'bg-gradient-to-br from-blue-600 to-indigo-600 text-white',
-  'bg-gradient-to-br from-emerald-500 to-teal-600 text-white',
-  'bg-gradient-to-br from-amber-500 to-orange-600 text-white',
-  'bg-gradient-to-br from-rose-500 to-pink-600 text-white',
-  'bg-gradient-to-br from-cyan-500 to-blue-600 text-white',
-  'bg-gradient-to-br from-violet-500 to-purple-600 text-white',
-] as const;
-
-function getAvatarStyle(seed: string): string {
-  const clean = seed.trim().toLowerCase() || 'dakbox';
-  let hash = 0;
-  for (let i = 0; i < clean.length; i += 1) {
-    hash = (hash * 31 + clean.charCodeAt(i)) >>> 0;
-  }
-  return AVATAR_PALETTES[hash % AVATAR_PALETTES.length];
-}
-
-function getInitials(nameOrEmail: string): string {
-  const cleaned = nameOrEmail.trim();
-  if (!cleaned) return 'D';
-  const local = cleaned.includes('@') ? cleaned.split('@')[0] : cleaned;
-  const parts = local.split(/[\s._-]+/).filter(Boolean);
-  if (parts.length >= 2) {
-    return `${parts[0].charAt(0)}${parts[1].charAt(0)}`.toUpperCase();
-  }
-  return local.slice(0, 2).toUpperCase();
 }
 
 const QUICK_REACTIONS = ['👍', '❤️', '😂', '🔥', '🎉'] as const;
@@ -324,6 +327,30 @@ function normalizeEncryptedPayload(raw: unknown): EncryptedPayload | null {
   };
 }
 
+function normalizeVoiceNote(raw: unknown): EmailVoiceNote | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.url !== 'string' ||
+    !obj.url.trim() ||
+    typeof obj.durationSeconds !== 'number' ||
+    !Number.isFinite(obj.durationSeconds)
+  ) {
+    return null;
+  }
+  return {
+    url: obj.url,
+    durationSeconds: Math.max(1, Math.min(60, Math.round(obj.durationSeconds))),
+  };
+}
+
+function normalizeSnapshotVoiceNote(raw: unknown): EmailSnapshotVoiceNote | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.url !== 'string' || !obj.url.trim()) return null;
+  return { url: obj.url };
+}
+
 function normalizeOriginalSnapshot(
   raw: unknown
 ): EmailOriginalSnapshot | null {
@@ -338,12 +365,14 @@ function normalizeOriginalSnapshot(
   }
   const snapshotAttachments = normalizeSnapshotAttachments(obj.attachments);
   const encryptedPayload = normalizeEncryptedPayload(obj.encryptedPayload);
+  const voiceNote = normalizeSnapshotVoiceNote(obj.voiceNote);
   return {
     subject: obj.subject,
     body: obj.body,
     sentAt: obj.sentAt,
     ...(snapshotAttachments ? { attachments: snapshotAttachments } : {}),
     ...(encryptedPayload ? { encryptedPayload } : {}),
+    ...(voiceNote ? { voiceNote } : {}),
   };
 }
 
@@ -397,6 +426,8 @@ export function MailboxHome({
   firebaseUser,
   directoryProfile,
   profileLoading,
+  pendingComposeTo,
+  onPendingComposeHandled,
   onProfileUpdated,
   onSignedOutWithNotice,
 }: MailboxHomeProps) {
@@ -450,11 +481,20 @@ export function MailboxHome({
   const [searchQuery, setSearchQuery] = useState('');
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [composeOpen, setComposeOpen] = useState(false);
+  const [composeInitialRecipient, setComposeInitialRecipient] = useState<
+    string | null
+  >(null);
   const [hasComposeDraft, setHasComposeDraft] = useState<boolean>(() =>
     hasStoredComposeDraft(firebaseUser.uid)
   );
 
-  // Profile display name editing state
+  // Profile display name & directory avatar cache state
+  const [directoryCache, setDirectoryCache] = useState<
+    Record<string, UserDirectoryEntry | null>
+  >({});
+  const fetchedDirectoryEmailsRef = useRef<Set<string>>(new Set());
+  const gateCapsMonitor = useCapsLockMonitor();
+  const unlockCapsMonitor = useCapsLockMonitor();
   const [editingName, setEditingName] = useState(false);
   const [draftName, setDraftName] = useState(
     directoryProfile?.displayName || firebaseUser.displayName || ''
@@ -474,6 +514,21 @@ export function MailboxHome({
   // Private user profile state (aliases, Secret Vault PIN, recovery settings)
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [userProfileLoading, setUserProfileLoading] = useState(true);
+  const [savingStatus, setSavingStatus] = useState(false);
+
+  // Real-time typing indicator state & debounce refs
+  const [remoteTypingIndicator, setRemoteTypingIndicator] = useState<{
+    typingUid: string;
+    typingName: string;
+    emailSubject: string;
+  } | null>(null);
+  const typingTimeoutRef = useRef<number | null>(null);
+  const lastTypingWriteAtRef = useRef<number>(0);
+  const activeTypingTargetRef = useRef<{
+    pairId: string;
+    participants: [string, string];
+    emailSubject: string;
+  } | null>(null);
 
   // Mandatory Recovery Gmail verification gate state
   const [gateGmailInput, setGateGmailInput] = useState('');
@@ -491,6 +546,9 @@ export function MailboxHome({
   // Top-right user menu & Account & Security modal state
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [securityModalOpen, setSecurityModalOpen] = useState(false);
+  const [savedAccounts, setSavedAccounts] = useState<SavedAccountMetadata[]>(
+    () => getSavedAccounts()
+  );
   const userMenuRef = useRef<HTMLDivElement | null>(null);
 
   // Burner Aliases modal state
@@ -523,6 +581,11 @@ export function MailboxHome({
     useState<DestructDurationSeconds | null>(null);
   const [replyVibe, setReplyVibe] = useState<EmailVibe>('normal');
   const [replyAttachments, setReplyAttachments] = useState<PendingAttachment[]>([]);
+  const replyVoiceRecorder = useVoiceRecorder();
+  const clearReplyVoiceNote = replyVoiceRecorder.clearVoiceNote;
+  const [replyVoiceUploadProgress, setReplyVoiceUploadProgress] = useState<
+    number | null
+  >(null);
   const [replySending, setReplySending] = useState(false);
   const [replyError, setReplyError] = useState<string | null>(null);
   const [showReplyQuotedPreview, setShowReplyQuotedPreview] = useState(false);
@@ -650,6 +713,59 @@ export function MailboxHome({
       document.removeEventListener('visibilitychange', syncPermission);
     };
   }, []);
+
+  useEffect(() => {
+    const candidates = new Set<string>();
+    for (const item of emails) {
+      const sender = (item.senderEmail || '').trim().toLowerCase();
+      const recipient = (item.recipientEmail || '').trim().toLowerCase();
+      if (sender && sender.endsWith(DAKBOX_DOMAIN) && !isReservedDakBoxEmail(sender)) {
+        candidates.add(sender);
+      }
+      if (
+        recipient &&
+        recipient.endsWith(DAKBOX_DOMAIN) &&
+        !isReservedDakBoxEmail(recipient)
+      ) {
+        candidates.add(recipient);
+      }
+    }
+
+    const toFetch = Array.from(candidates).filter(
+      (addr) => !fetchedDirectoryEmailsRef.current.has(addr)
+    );
+    if (toFetch.length === 0) return;
+
+    toFetch.forEach((addr) => fetchedDirectoryEmailsRef.current.add(addr));
+    let cancelled = false;
+
+    void Promise.all(
+      toFetch.map(async (addr) => {
+        try {
+          const snap = await getDoc(doc(db, 'user_directory', addr));
+          return {
+            addr,
+            entry: snap.exists() ? (snap.data() as UserDirectoryEntry) : null,
+          };
+        } catch {
+          return { addr, entry: null };
+        }
+      })
+    ).then((results) => {
+      if (cancelled) return;
+      setDirectoryCache((prev) => {
+        const next = { ...prev };
+        for (const { addr, entry } of results) {
+          next[addr] = entry;
+        }
+        return next;
+      });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [emails]);
 
   useEffect(() => {
     if (!toastMessage) return;
@@ -799,6 +915,8 @@ export function MailboxHome({
       });
       return [];
     });
+    clearReplyVoiceNote();
+    setReplyVoiceUploadProgress(null);
     setReplyError(null);
     setShowReplyQuotedPreview(false);
     setShowDetailQuotedText(false);
@@ -814,7 +932,7 @@ export function MailboxHome({
     setDecrypting(false);
     setAntiCaptureRevealed(false);
     setAntiCaptureWatermarkTime(new Date().toLocaleString());
-  }, [selectedEmailId]);
+  }, [selectedEmailId, clearReplyVoiceNote]);
 
   useEffect(() => {
     if (!antiCaptureRevealed) return;
@@ -879,6 +997,9 @@ export function MailboxHome({
               typeof data.recoveryKeyHash === 'string'
                 ? data.recoveryKeyHash
                 : undefined,
+            availabilityStatus: normalizeAvailabilityStatus(
+              data.availabilityStatus
+            ),
           });
         } else {
           setUserProfile(null);
@@ -1046,6 +1167,7 @@ export function MailboxHome({
               typeof data.proofHash === 'string' ? data.proofHash : undefined,
             originalSnapshot: normalizeOriginalSnapshot(data.originalSnapshot),
             attachments: normalizeAttachments(data.attachments),
+            voiceNote: normalizeVoiceNote(data.voiceNote),
             editHistory: normalizeEditHistory(data.editHistory),
             destructDurationSeconds:
               data.destructDurationSeconds === 60 ||
@@ -1232,6 +1354,48 @@ export function MailboxHome({
     return () => window.clearInterval(intervalId);
   }, [hasExpiringEmails]);
 
+  useEffect(() => {
+    if (profileLoading || userProfileLoading) return;
+    const resolvedEmail = resolveUserDakBoxEmail(
+      userProfile,
+      directoryProfile,
+      firebaseUser.email
+    );
+    if (!resolvedEmail || !resolvedEmail.endsWith(DAKBOX_DOMAIN)) return;
+    const resolvedName =
+      userProfile?.displayName ||
+      directoryProfile?.displayName ||
+      firebaseUser.displayName ||
+      resolvedEmail;
+    const resolvedAvatarUrl =
+      userProfile?.avatarUrl ??
+      directoryProfile?.avatarUrl ??
+      firebaseUser.photoURL ??
+      null;
+    const resolvedAvatarColor =
+      userProfile?.avatarColor ?? directoryProfile?.avatarColor ?? null;
+    const resolvedAvatarEmoji =
+      userProfile?.avatarEmoji ?? directoryProfile?.avatarEmoji ?? null;
+
+    setSavedAccounts(
+      upsertSavedAccount({
+        dakboxEmail: resolvedEmail,
+        displayName: resolvedName,
+        avatarUrl: resolvedAvatarUrl,
+        avatarColor: resolvedAvatarColor,
+        avatarEmoji: resolvedAvatarEmoji,
+      })
+    );
+  }, [
+    profileLoading,
+    userProfileLoading,
+    userProfile,
+    directoryProfile,
+    firebaseUser.email,
+    firebaseUser.displayName,
+    firebaseUser.photoURL,
+  ]);
+
   if (fatalError) {
     throw fatalError;
   }
@@ -1246,10 +1410,68 @@ export function MailboxHome({
     directoryProfile?.displayName ||
     firebaseUser.displayName ||
     emailAddress;
+  const effectiveAvatarUrl =
+    userProfile?.avatarUrl ??
+    directoryProfile?.avatarUrl ??
+    firebaseUser.photoURL ??
+    null;
+  const effectiveAvatarColor =
+    userProfile?.avatarColor ?? directoryProfile?.avatarColor ?? null;
+  const effectiveAvatarEmoji =
+    userProfile?.avatarEmoji ?? directoryProfile?.avatarEmoji ?? null;
   const userAliases = useMemo(
     () => userProfile?.aliases ?? [],
     [userProfile?.aliases]
   );
+  const currentAvailabilityStatus: AvailabilityStatus =
+    normalizeAvailabilityStatus(
+      userProfile?.availabilityStatus ?? directoryProfile?.availabilityStatus
+    );
+  const activeStatusOption = getAvailabilityStatusOption(
+    currentAvailabilityStatus
+  );
+
+  const resolveDirectoryEntryForEmail = (
+    rawEmail: string | null | undefined
+  ): UserDirectoryEntry | null => {
+    const clean = (rawEmail || '').trim().toLowerCase();
+    if (!clean) return null;
+    if (emailAddress && clean === emailAddress.trim().toLowerCase()) {
+      return {
+        uid: firebaseUser.uid,
+        email: emailAddress,
+        displayName: effectiveDisplayName,
+        availabilityStatus: currentAvailabilityStatus,
+        avatarUrl: effectiveAvatarUrl,
+        avatarColor: effectiveAvatarColor,
+        avatarEmoji: effectiveAvatarEmoji,
+      };
+    }
+    return directoryCache[clean] ?? null;
+  };
+
+  const handleOpenComposeWithRecipient = (recipient?: string | null) => {
+    setComposeInitialRecipient(recipient ? recipient.trim().toLowerCase() : null);
+    setComposeOpen(true);
+  };
+
+  // Auto-open Compose pre-filled when visiting with ?to=someone@dakbox.com (or right after login)
+  useEffect(() => {
+    if (userProfileLoading || !isRecoveryGmailVerified) return;
+    const fromSession = consumePendingComposeTo();
+    const targetRecipient = pendingComposeTo || fromSession;
+    if (!targetRecipient) return;
+
+    clearUrlToParam();
+    onPendingComposeHandled?.();
+    setComposeInitialRecipient(targetRecipient.trim().toLowerCase());
+    setComposeOpen(true);
+  }, [
+    userProfileLoading,
+    isRecoveryGmailVerified,
+    pendingComposeTo,
+    onPendingComposeHandled,
+  ]);
 
   const unreadInboxCount = useMemo(
     () => emails.filter((item) => item.folder === 'inbox' && !item.isRead).length,
@@ -1380,6 +1602,8 @@ export function MailboxHome({
           return;
         }
         if (replyOpen) {
+          clearReplyVoiceNote();
+          setReplyVoiceUploadProgress(null);
           setReplyOpen(false);
           return;
         }
@@ -1445,6 +1669,7 @@ export function MailboxHome({
     userMenuOpen,
     mobileSidebarOpen,
     replyOpen,
+    clearReplyVoiceNote,
   ]);
 
   const visibleEmails = useMemo(() => {
@@ -1488,6 +1713,214 @@ export function MailboxHome({
     if (found && found.folder === 'vault' && !vaultUnlocked) return null;
     return found;
   }, [emails, selectedEmailId, vaultUnlocked]);
+
+  const clearTypingIndicator = useCallback(() => {
+    if (typingTimeoutRef.current !== null) {
+      window.clearTimeout(typingTimeoutRef.current);
+      typingTimeoutRef.current = null;
+    }
+    lastTypingWriteAtRef.current = 0;
+    const target = activeTypingTargetRef.current;
+    activeTypingTargetRef.current = null;
+    if (!target || !firebaseUser?.uid) return;
+
+    void setDoc(doc(db, 'typing_indicators', target.pairId), {
+      typingUid: '',
+      typingName:
+        effectiveDisplayName.trim().slice(0, 80) ||
+        emailAddress ||
+        'DakBox User',
+      emailSubject: (target.emailSubject || '').slice(0, 200),
+      participants: target.participants,
+      updatedAt: serverTimestamp(),
+    }).catch(() => {
+      // Ignore cleanup errors on sign-out or transient network drops
+    });
+  }, [firebaseUser.uid, effectiveDisplayName, emailAddress]);
+
+  const clearTypingIndicatorRef = useRef(clearTypingIndicator);
+  clearTypingIndicatorRef.current = clearTypingIndicator;
+  useEffect(() => {
+    return () => {
+      clearTypingIndicatorRef.current();
+    };
+  }, []);
+
+  // Debounced (2s) typing_indicators/{pairId} writer for inline reply
+  useEffect(() => {
+    if (!replyOpen || !selectedEmail || isVerifiedSystemMail(selectedEmail)) {
+      clearTypingIndicator();
+      return;
+    }
+
+    const otherUid =
+      selectedEmail.senderUid === firebaseUser.uid
+        ? selectedEmail.recipientUid || ''
+        : selectedEmail.senderUid;
+    if (!otherUid || otherUid === firebaseUser.uid) {
+      clearTypingIndicator();
+      return;
+    }
+
+    const { pairId, participants } = buildTypingPairId(
+      firebaseUser.uid,
+      otherUid
+    );
+
+    if (
+      activeTypingTargetRef.current &&
+      activeTypingTargetRef.current.pairId !== pairId
+    ) {
+      clearTypingIndicator();
+    }
+
+    if (!replyBody.trim()) {
+      clearTypingIndicator();
+      return;
+    }
+
+    const emailSubject = (selectedEmail.subject || '').slice(0, 200);
+    const displayName =
+      effectiveDisplayName.trim().slice(0, 80) ||
+      emailAddress ||
+      'DakBox User';
+
+    const writeTypingHeartbeat = () => {
+      lastTypingWriteAtRef.current = Date.now();
+      activeTypingTargetRef.current = {
+        pairId,
+        participants,
+        emailSubject,
+      };
+      void setDoc(doc(db, 'typing_indicators', pairId), {
+        typingUid: firebaseUser.uid,
+        typingName: displayName,
+        emailSubject,
+        participants,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {
+        // Ignore transient typing indicator write failures
+      });
+    };
+
+    const elapsed = Date.now() - lastTypingWriteAtRef.current;
+    if (elapsed >= 2000) {
+      if (typingTimeoutRef.current !== null) {
+        window.clearTimeout(typingTimeoutRef.current);
+        typingTimeoutRef.current = null;
+      }
+      writeTypingHeartbeat();
+    } else {
+      if (typingTimeoutRef.current !== null) {
+        window.clearTimeout(typingTimeoutRef.current);
+      }
+      typingTimeoutRef.current = window.setTimeout(() => {
+        typingTimeoutRef.current = null;
+        writeTypingHeartbeat();
+      }, 2000 - elapsed);
+    }
+  }, [
+    replyOpen,
+    replyBody,
+    selectedEmail,
+    firebaseUser.uid,
+    effectiveDisplayName,
+    emailAddress,
+    clearTypingIndicator,
+  ]);
+
+  // Real-time typing_indicators/{pairId} listener inside Email Detail View
+  useEffect(() => {
+    if (!selectedEmail || isVerifiedSystemMail(selectedEmail)) {
+      setRemoteTypingIndicator(null);
+      return;
+    }
+
+    const otherUid =
+      selectedEmail.senderUid === firebaseUser.uid
+        ? selectedEmail.recipientUid || ''
+        : selectedEmail.senderUid;
+    if (!otherUid || otherUid === firebaseUser.uid) {
+      setRemoteTypingIndicator(null);
+      return;
+    }
+
+    const { pairId } = buildTypingPairId(firebaseUser.uid, otherUid);
+    const fallbackName =
+      (selectedEmail.senderUid === firebaseUser.uid
+        ? selectedEmail.recipientName || selectedEmail.recipientEmail
+        : selectedEmail.senderName || selectedEmail.senderEmail) || 'Someone';
+
+    let expiryTimer: number | null = null;
+    const clearExpiry = () => {
+      if (expiryTimer !== null) {
+        window.clearTimeout(expiryTimer);
+        expiryTimer = null;
+      }
+    };
+
+    const unsubscribe = onSnapshot(
+      doc(db, 'typing_indicators', pairId),
+      (snap) => {
+        clearExpiry();
+        if (!snap.exists()) {
+          setRemoteTypingIndicator(null);
+          return;
+        }
+        const data = snap.data() as Record<string, unknown>;
+        const typingUid =
+          typeof data.typingUid === 'string' ? data.typingUid : '';
+        const typingName =
+          typeof data.typingName === 'string' && data.typingName.trim()
+            ? data.typingName.trim()
+            : fallbackName;
+        const emailSubject =
+          typeof data.emailSubject === 'string' ? data.emailSubject : '';
+        const updatedAtDate = toDateOrNull(data.updatedAt);
+
+        if (typingUid !== otherUid || !updatedAtDate) {
+          setRemoteTypingIndicator(null);
+          return;
+        }
+
+        const ageMs = Date.now() - updatedAtDate.getTime();
+        if (ageMs > 6000) {
+          setRemoteTypingIndicator(null);
+          return;
+        }
+
+        setRemoteTypingIndicator({
+          typingUid,
+          typingName,
+          emailSubject,
+        });
+
+        const remainingMs = Math.max(250, 6000 - Math.max(0, ageMs));
+        expiryTimer = window.setTimeout(() => {
+          setRemoteTypingIndicator(null);
+        }, remainingMs);
+      },
+      () => {
+        clearExpiry();
+        setRemoteTypingIndicator(null);
+      }
+    );
+
+    return () => {
+      clearExpiry();
+      unsubscribe();
+    };
+  }, [
+    firebaseUser.uid,
+    selectedEmail?.id,
+    selectedEmail?.senderUid,
+    selectedEmail?.recipientUid,
+    selectedEmail?.type,
+    selectedEmail?.senderEmail,
+    selectedEmail?.senderName,
+    selectedEmail?.recipientName,
+    selectedEmail?.recipientEmail,
+  ]);
 
   const historyModalEmail = useMemo(() => {
     if (!historyModalEmailId) return null;
@@ -1620,6 +2053,106 @@ export function MailboxHome({
       );
       return next;
     });
+  };
+
+  const handleChangeAvailabilityStatus = async (
+    nextStatus: AvailabilityStatus
+  ) => {
+    if (savingStatus) return;
+    if (nextStatus === currentAvailabilityStatus) {
+      setUserMenuOpen(false);
+      return;
+    }
+
+    setSavingStatus(true);
+    const nextOption = getAvailabilityStatusOption(nextStatus);
+    const uidPath = `users/${firebaseUser.uid}`;
+
+    try {
+      await updateDoc(doc(db, 'users', firebaseUser.uid), {
+        availabilityStatus: nextStatus,
+        updatedAt: serverTimestamp(),
+      });
+
+      if (emailAddress) {
+        const dirPath = `user_directory/${emailAddress}`;
+        try {
+          if (directoryProfile) {
+            await updateDoc(doc(db, 'user_directory', emailAddress), {
+              availabilityStatus: nextStatus,
+            });
+            onProfileUpdated({
+              ...directoryProfile,
+              availabilityStatus: nextStatus,
+            });
+          } else {
+            const dirRef = doc(db, 'user_directory', emailAddress);
+            const dirSnap = await getDoc(dirRef);
+            if (dirSnap.exists()) {
+              await updateDoc(dirRef, {
+                availabilityStatus: nextStatus,
+              });
+              const dirData = dirSnap.data() as UserDirectoryEntry;
+              onProfileUpdated({
+                ...dirData,
+                availabilityStatus: nextStatus,
+              });
+            } else {
+              const externalAuthEmail =
+                firebaseUser.email &&
+                !firebaseUser.email.toLowerCase().endsWith(DAKBOX_DOMAIN)
+                  ? firebaseUser.email.toLowerCase()
+                  : undefined;
+              await setDoc(dirRef, {
+                uid: firebaseUser.uid,
+                email: emailAddress,
+                displayName: effectiveDisplayName.trim().slice(0, 80),
+                ...(externalAuthEmail ? { authEmail: externalAuthEmail } : {}),
+                availabilityStatus: nextStatus,
+                createdAt: serverTimestamp(),
+              });
+              onProfileUpdated({
+                uid: firebaseUser.uid,
+                email: emailAddress,
+                displayName: effectiveDisplayName.trim().slice(0, 80),
+                ...(externalAuthEmail ? { authEmail: externalAuthEmail } : {}),
+                availabilityStatus: nextStatus,
+                createdAt: null,
+              });
+            }
+          }
+        } catch (dirError) {
+          if (isPermissionError(dirError)) {
+            try {
+              handleFirestoreError(
+                dirError,
+                OperationType.UPDATE,
+                dirPath
+              );
+            } catch (wrapped) {
+              setFatalError(wrapped as Error);
+              return;
+            }
+          }
+          throw dirError;
+        }
+      }
+
+      setUserMenuOpen(false);
+      setToastMessage(`Status updated: ${nextOption.menuLabel}`);
+    } catch (error) {
+      if (isPermissionError(error)) {
+        try {
+          handleFirestoreError(error, OperationType.UPDATE, uidPath);
+        } catch (wrapped) {
+          setFatalError(wrapped as Error);
+          return;
+        }
+      }
+      setToastMessage('Could not update availability status. Please try again.');
+    } finally {
+      setSavingStatus(false);
+    }
   };
 
   const handleMoveEmailFolder = async (
@@ -2912,8 +3445,15 @@ export function MailboxHome({
       return;
     }
 
-    if (!replyBody.trim()) {
-      setReplyError('Please write a reply message before sending.');
+    if (replyVoiceRecorder.status === 'recording') {
+      setReplyError('Please stop your voice recording before sending.');
+      return;
+    }
+
+    if (!replyBody.trim() && !replyVoiceRecorder.recordedNote) {
+      setReplyError(
+        'Please write a reply message or record a voice note before sending.'
+      );
       return;
     }
 
@@ -2983,11 +3523,35 @@ export function MailboxHome({
     const cleanSenderName = isUsingAlias
       ? 'Anonymous Alias'
       : effectiveDisplayName.trim().slice(0, 80);
-    const cleanReplyBody = replyBody.slice(0, 10000);
+    const cleanReplyBody = (
+      replyBody.trim() ? replyBody : '🎙️ Voice Note'
+    ).slice(0, 10000);
 
     const completedReplyAttachments = replyAttachments
       .filter((item) => item.status === 'done' && item.attachment)
       .map((item) => item.attachment!);
+
+    let uploadedReplyVoiceNote: EmailVoiceNote | null = null;
+    if (replyVoiceRecorder.recordedNote) {
+      try {
+        setReplyVoiceUploadProgress(0);
+        uploadedReplyVoiceNote = await uploadVoiceNoteToCloudinary(
+          replyVoiceRecorder.recordedNote.blob,
+          replyVoiceRecorder.recordedNote.extension,
+          replyVoiceRecorder.recordedNote.durationSeconds,
+          (percent) => setReplyVoiceUploadProgress(percent)
+        );
+      } catch (err) {
+        setReplyError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to upload voice note to Cloudinary. Please try again.'
+        );
+        setReplyVoiceUploadProgress(null);
+        setReplySending(false);
+        return;
+      }
+    }
 
     let proof;
     try {
@@ -2997,9 +3561,13 @@ export function MailboxHome({
         subject: replySubject,
         body: cleanReplyBody,
         attachments: completedReplyAttachments,
+        ...(uploadedReplyVoiceNote
+          ? { voiceNoteUrl: uploadedReplyVoiceNote.url }
+          : {}),
       });
     } catch {
       setReplyError('Unable to generate cryptographic proof for this reply.');
+      setReplyVoiceUploadProgress(null);
       setReplySending(false);
       return;
     }
@@ -3010,6 +3578,9 @@ export function MailboxHome({
       completedReplyAttachments.length > 0
         ? { attachments: completedReplyAttachments }
         : {};
+    const replyVoiceNoteFields = uploadedReplyVoiceNote
+      ? { voiceNote: uploadedReplyVoiceNote }
+      : {};
 
     const batch = writeBatch(db);
     batch.set(senderDocRef, {
@@ -3027,6 +3598,7 @@ export function MailboxHome({
       subject: replySubject,
       body: cleanReplyBody,
       ...replyAttachmentFields,
+      ...replyVoiceNoteFields,
       isRead: false,
       isStarred: false,
       type: 'user_mail',
@@ -3053,6 +3625,7 @@ export function MailboxHome({
       subject: replySubject,
       body: cleanReplyBody,
       ...replyAttachmentFields,
+      ...replyVoiceNoteFields,
       isRead: false,
       isStarred: false,
       type: 'user_mail',
@@ -3076,6 +3649,7 @@ export function MailboxHome({
         }
       }
       setReplyError('Could not send your reply. Please try again.');
+      setReplyVoiceUploadProgress(null);
       setReplySending(false);
       return;
     }
@@ -3085,6 +3659,9 @@ export function MailboxHome({
     setReplyDestructDurationSeconds(null);
     setReplyVibe('normal');
     clearReplyAttachments();
+    clearReplyVoiceNote();
+    clearTypingIndicator();
+    setReplyVoiceUploadProgress(null);
     setReplyOpen(false);
     setShowReplyQuotedPreview(false);
     setShowReplyEmojiPicker(false);
@@ -3095,6 +3672,7 @@ export function MailboxHome({
 
   const handleSignOut = async () => {
     setSigningOut(true);
+    clearTypingIndicator();
     setVaultUnlocked(false);
     setDecryptedBody(null);
     setUnlockPasswordInput('');
@@ -3102,6 +3680,28 @@ export function MailboxHome({
     setAntiCaptureRevealed(false);
     try {
       await signOut(auth);
+    } finally {
+      setSigningOut(false);
+    }
+  };
+
+  const handleSwitchAccount = async (targetEmail?: string | null) => {
+    setUserMenuOpen(false);
+    setSigningOut(true);
+    clearTypingIndicator();
+    setVaultUnlocked(false);
+    setDecryptedBody(null);
+    setUnlockPasswordInput('');
+    setDecryptError(null);
+    setAntiCaptureRevealed(false);
+    try {
+      await signOut(auth);
+      onSignedOutWithNotice?.(
+        targetEmail
+          ? `Enter your password to sign in as ${targetEmail}.`
+          : 'Sign in with another DakBox account.',
+        targetEmail ?? null
+      );
     } finally {
       setSigningOut(false);
     }
@@ -3738,10 +4338,14 @@ export function MailboxHome({
                         setGatePasswordInput(e.target.value);
                         if (gateError) setGateError(null);
                       }}
+                      onKeyDown={gateCapsMonitor.capsLockHandlers.onKeyDown}
+                      onKeyUp={gateCapsMonitor.capsLockHandlers.onKeyUp}
+                      onBlur={gateCapsMonitor.capsLockHandlers.onBlur}
                       placeholder="Enter your current DakBox password"
                       className="block w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-10 pr-4 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
                     />
                   </div>
+                  <CapsLockWarningBadge visible={gateCapsMonitor.capsLockOn} />
                   <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
                     Firebase will verify your password and send a real verification link directly to your Recovery Gmail.
                   </p>
@@ -4051,23 +4655,40 @@ export function MailboxHome({
             <div ref={userMenuRef} className="relative">
               <button
                 type="button"
-                onClick={() => setUserMenuOpen((prev) => !prev)}
+                onClick={() => {
+                  setUserMenuOpen((prev) => {
+                    const next = !prev;
+                    if (next) {
+                      setSavedAccounts(getSavedAccounts());
+                    }
+                    return next;
+                  });
+                }}
                 aria-haspopup="menu"
                 aria-expanded={userMenuOpen}
                 aria-label="Open user account menu"
+                title={`Status: ${activeStatusOption.menuLabel}`}
                 className={`inline-flex min-h-[40px] items-center gap-2 rounded-xl border px-2.5 py-1.5 text-left transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
                   userMenuOpen
                     ? 'border-blue-300 dark:border-blue-500/50 bg-blue-50/60 dark:bg-blue-500/15 shadow-xs'
                     : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 hover:border-slate-300 dark:hover:border-slate-600'
                 }`}
               >
-                <div
-                  aria-hidden="true"
-                  className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full font-display text-xs font-bold shadow-xs ${getAvatarStyle(
-                    emailAddress || effectiveDisplayName
-                  )}`}
-                >
-                  {getInitials(effectiveDisplayName)}
+                <div className="relative shrink-0">
+                  <UserAvatar
+                    displayName={effectiveDisplayName}
+                    email={emailAddress}
+                    avatarUrl={effectiveAvatarUrl}
+                    avatarColor={effectiveAvatarColor}
+                    avatarEmoji={effectiveAvatarEmoji}
+                    size="xs"
+                  />
+                  <span
+                    aria-hidden="true"
+                    className="absolute -bottom-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full bg-white dark:bg-slate-900 text-[10px] leading-none shadow-2xs ring-1 ring-slate-200 dark:ring-slate-700"
+                  >
+                    {activeStatusOption.emoji}
+                  </span>
                 </div>
                 <div className="hidden sm:flex items-center gap-2 min-w-0">
                   <span className="max-w-[130px] truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -4088,15 +4709,72 @@ export function MailboxHome({
                 <div
                   role="menu"
                   aria-label="User account menu"
-                  className="absolute right-0 mt-2 w-64 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-1.5 shadow-xl z-40 animate-dakbox-slide-up"
+                  className="absolute right-0 mt-2 w-72 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-1.5 shadow-xl z-40 animate-dakbox-slide-up max-h-[85dvh] overflow-y-auto"
                 >
-                  <div className="border-b border-slate-100 dark:border-slate-800 px-3 py-2.5">
-                    <p className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-                      {effectiveDisplayName}
-                    </p>
-                    <p className="mt-0.5 font-mono text-xs text-slate-500 dark:text-slate-400 truncate">
-                      {emailAddress}
-                    </p>
+                  <div className="border-b border-slate-100 dark:border-slate-800 px-3 py-2.5 flex items-center gap-2.5">
+                    <UserAvatar
+                      displayName={effectiveDisplayName}
+                      email={emailAddress}
+                      avatarUrl={effectiveAvatarUrl}
+                      avatarColor={effectiveAvatarColor}
+                      avatarEmoji={effectiveAvatarEmoji}
+                      size="sm"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                          {effectiveDisplayName}
+                        </p>
+                        <span className="shrink-0 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-1.5 py-0.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                          {activeStatusOption.emoji} {activeStatusOption.label}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 font-mono text-xs text-slate-500 dark:text-slate-400 truncate">
+                        {emailAddress}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="border-b border-slate-100 dark:border-slate-800 px-2 py-2 space-y-1">
+                    <div className="flex items-center justify-between px-1 pb-0.5">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                        Live Availability
+                      </span>
+                      {savingStatus && (
+                        <Loader2 className="h-3 w-3 animate-spin text-blue-600 dark:text-blue-400" />
+                      )}
+                    </div>
+                    <div className="grid grid-cols-1 gap-1">
+                      {AVAILABILITY_STATUS_OPTIONS.map((option) => {
+                        const isSelected =
+                          currentAvailabilityStatus === option.value;
+                        return (
+                          <button
+                            key={option.value}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={isSelected}
+                            disabled={savingStatus}
+                            onClick={() =>
+                              void handleChangeAvailabilityStatus(option.value)
+                            }
+                            className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-60 ${
+                              isSelected
+                                ? 'bg-blue-50 dark:bg-blue-500/15 text-blue-800 dark:text-blue-200 border border-blue-200 dark:border-blue-500/35'
+                                : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 border border-transparent'
+                            }`}
+                          >
+                            <span className="flex items-center gap-2">
+                              <span aria-hidden="true">{option.emoji}</span>
+                              <span>{option.label}</span>
+                            </span>
+                            {isSelected && (
+                              <Check className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
 
                   <div className="py-1 space-y-0.5">
@@ -4110,7 +4788,7 @@ export function MailboxHome({
                       className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white whitespace-nowrap"
                     >
                       <ShieldCheck className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
-                      <span>Security Center</span>
+                      <span>Profile &amp; Security Center</span>
                     </button>
 
                     <button
@@ -4181,6 +4859,87 @@ export function MailboxHome({
                         ⇧P
                       </kbd>
                     </button>
+                  </div>
+
+                  {/* Saved Accounts Switcher (No passwords stored) */}
+                  <div className="border-t border-slate-100 dark:border-slate-800 px-2 py-2 space-y-1.5">
+                    <div className="flex items-center justify-between px-1">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                        Saved Accounts
+                      </span>
+                      <button
+                        type="button"
+                        disabled={signingOut}
+                        onClick={() => void handleSwitchAccount(null)}
+                        className="text-[11px] font-semibold text-blue-600 dark:text-blue-400 hover:underline disabled:opacity-50"
+                      >
+                        + Add account
+                      </button>
+                    </div>
+                    {savedAccounts.length > 0 && (
+                      <div className="space-y-1 max-h-40 overflow-y-auto">
+                        {savedAccounts.map((acc) => {
+                          const isCurrent =
+                            acc.dakboxEmail === emailAddress.trim().toLowerCase();
+                          return (
+                            <div
+                              key={acc.dakboxEmail}
+                              className={`flex items-center gap-1.5 rounded-xl border px-1.5 py-1 transition-colors ${
+                                isCurrent
+                                  ? 'border-blue-200 dark:border-blue-500/35 bg-blue-50/60 dark:bg-blue-500/10'
+                                  : 'border-transparent hover:bg-slate-100 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                role="menuitem"
+                                disabled={signingOut || isCurrent}
+                                onClick={() =>
+                                  void handleSwitchAccount(acc.dakboxEmail)
+                                }
+                                className="flex min-w-0 flex-1 items-center gap-2 px-1 py-1 text-left disabled:cursor-default"
+                              >
+                                <UserAvatar
+                                  displayName={acc.displayName}
+                                  email={acc.dakboxEmail}
+                                  avatarUrl={acc.avatarUrl}
+                                  avatarColor={acc.avatarColor}
+                                  avatarEmoji={acc.avatarEmoji}
+                                  size="xs"
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                    {acc.displayName}
+                                  </p>
+                                  <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                    {acc.dakboxEmail}
+                                  </p>
+                                </div>
+                                {isCurrent && (
+                                  <span className="shrink-0 rounded bg-blue-100 dark:bg-blue-900/60 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700 dark:text-blue-300">
+                                    Active
+                                  </span>
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setSavedAccounts(
+                                    removeSavedAccount(acc.dakboxEmail)
+                                  );
+                                }}
+                                aria-label={`Remove ${acc.dakboxEmail} from saved accounts`}
+                                title="Remove from this device"
+                                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-slate-400 dark:text-slate-500 transition-colors hover:bg-slate-200/80 dark:hover:bg-slate-700 hover:text-slate-800 dark:hover:text-slate-100"
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
 
                   <div className="border-t border-slate-100 dark:border-slate-800 pt-1">
@@ -4428,15 +5187,20 @@ export function MailboxHome({
           {/* Compact Account Footer inside Sidebar */}
           <div className="mt-6 border-t border-slate-200/80 dark:border-slate-800 pt-4 space-y-3">
             <div className="flex items-start justify-between gap-2">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <div
-                  aria-hidden="true"
-                  className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full font-display text-xs font-bold shadow-xs ${getAvatarStyle(
-                    emailAddress || effectiveDisplayName
-                  )}`}
-                >
-                  {getInitials(effectiveDisplayName)}
-                </div>
+              <button
+                type="button"
+                onClick={() => setSecurityModalOpen(true)}
+                title="Open Profile & Avatar Settings"
+                className="flex items-center gap-2.5 min-w-0 text-left rounded-xl p-1 -m-1 transition-colors hover:bg-slate-200/60 dark:hover:bg-slate-800/80"
+              >
+                <UserAvatar
+                  displayName={effectiveDisplayName}
+                  email={emailAddress}
+                  avatarUrl={effectiveAvatarUrl}
+                  avatarColor={effectiveAvatarColor}
+                  avatarEmoji={effectiveAvatarEmoji}
+                  size="sm"
+                />
                 <div className="min-w-0">
                   <p className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
                     {effectiveDisplayName}
@@ -4445,7 +5209,7 @@ export function MailboxHome({
                     {emailAddress}
                   </p>
                 </div>
-              </div>
+              </button>
               <button
                 type="button"
                 onClick={handleStartEdit}
@@ -5057,36 +5821,62 @@ export function MailboxHome({
                       </div>
 
                       <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 dark:border-slate-800 pb-5">
-                        <div className="flex items-start gap-3.5 min-w-0">
-                          <div
-                            className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full font-display text-sm font-bold shadow-xs ${getAvatarStyle(
-                              selectedEmail.senderEmail ||
-                                selectedEmail.senderName ||
-                                'D'
-                            )}`}
-                          >
-                            {getInitials(
-                              selectedEmail.senderName ||
-                                selectedEmail.senderEmail ||
-                                'D'
-                            )}
-                          </div>
-                          <div
-                            className={`min-w-0 space-y-1 ${
-                              privacyMode
-                                ? 'blur-sm transition duration-200 group-hover/reading:blur-none select-none group-hover/reading:select-auto'
-                                : 'transition duration-200'
-                            }`}
-                          >
-                            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
-                              <span className="font-semibold text-slate-900 dark:text-slate-100">
-                                {selectedEmail.senderName ||
-                                  selectedEmail.senderEmail}
-                              </span>
-                              <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
-                                &lt;{selectedEmail.senderEmail}&gt;
-                              </span>
-                              {isVerifiedSystemMail(selectedEmail) && (
+                        {(() => {
+                          const senderDirEntry = resolveDirectoryEntryForEmail(
+                            selectedEmail.senderEmail
+                          );
+                          const senderDisplay =
+                            senderDirEntry?.displayName ||
+                            selectedEmail.senderName ||
+                            selectedEmail.senderEmail;
+                          return (
+                            <div className="flex items-start gap-3.5 min-w-0">
+                              <UserHoverCard
+                                email={selectedEmail.senderEmail}
+                                displayName={senderDisplay}
+                                directoryEntry={senderDirEntry}
+                                isSystemVerified={isVerifiedSystemMail(
+                                  selectedEmail
+                                )}
+                                disabled={privacyMode}
+                                onSendMail={handleOpenComposeWithRecipient}
+                              >
+                                <UserAvatar
+                                  displayName={senderDisplay}
+                                  email={selectedEmail.senderEmail}
+                                  avatarUrl={senderDirEntry?.avatarUrl}
+                                  avatarColor={senderDirEntry?.avatarColor}
+                                  avatarEmoji={senderDirEntry?.avatarEmoji}
+                                  size="md"
+                                  className="cursor-pointer"
+                                />
+                              </UserHoverCard>
+                              <div
+                                className={`min-w-0 space-y-1 ${
+                                  privacyMode
+                                    ? 'blur-sm transition duration-200 group-hover/reading:blur-none select-none group-hover/reading:select-auto'
+                                    : 'transition duration-200'
+                                }`}
+                              >
+                                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
+                                  <UserHoverCard
+                                    email={selectedEmail.senderEmail}
+                                    displayName={senderDisplay}
+                                    directoryEntry={senderDirEntry}
+                                    isSystemVerified={isVerifiedSystemMail(
+                                      selectedEmail
+                                    )}
+                                    disabled={privacyMode}
+                                    onSendMail={handleOpenComposeWithRecipient}
+                                  >
+                                    <span className="font-semibold text-slate-900 dark:text-slate-100 hover:underline decoration-slate-300 dark:decoration-slate-600 underline-offset-2 cursor-pointer">
+                                      {senderDisplay}
+                                    </span>
+                                  </UserHoverCard>
+                                  <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
+                                    &lt;{selectedEmail.senderEmail}&gt;
+                                  </span>
+                                  {isVerifiedSystemMail(selectedEmail) && (
                                 <span className="inline-flex items-center gap-1 rounded-md border border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-500/15 px-2 py-0.5 text-xs font-semibold text-emerald-800 dark:text-emerald-300 whitespace-nowrap">
                                   <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
                                   <span>Verified DakBox System ✓</span>
@@ -5103,6 +5893,8 @@ export function MailboxHome({
                             </p>
                           </div>
                         </div>
+                          );
+                        })()}
 
                         <div className="flex flex-col items-end gap-1.5 shrink-0">
                           <time className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
@@ -5220,46 +6012,65 @@ export function MailboxHome({
                                     </div>
                                   )}
 
-                                  <div className="flex flex-col sm:flex-row gap-2.5">
-                                    <div className="relative flex-1">
-                                      <input
-                                        type={
-                                          showUnlockPassword
-                                            ? 'text'
-                                            : 'password'
-                                        }
-                                        autoComplete="off"
-                                        disabled={decrypting}
-                                        value={unlockPasswordInput}
-                                        onChange={(e) => {
-                                          setUnlockPasswordInput(
-                                            e.target.value
-                                          );
-                                          if (decryptError)
-                                            setDecryptError(null);
-                                        }}
-                                        placeholder="Enter secret password to unlock..."
-                                        aria-label="Secret password to decrypt email"
-                                        className="block w-full min-h-[42px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pl-3.5 pr-10 py-2 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/15"
+                                  <div className="flex flex-col sm:flex-row gap-2.5 items-start">
+                                    <div className="flex-1 w-full">
+                                      <div className="relative">
+                                        <input
+                                          type={
+                                            showUnlockPassword
+                                              ? 'text'
+                                              : 'password'
+                                          }
+                                          autoComplete="off"
+                                          disabled={decrypting}
+                                          value={unlockPasswordInput}
+                                          onChange={(e) => {
+                                            setUnlockPasswordInput(
+                                              e.target.value
+                                            );
+                                            if (decryptError)
+                                              setDecryptError(null);
+                                          }}
+                                          onKeyDown={
+                                            unlockCapsMonitor.capsLockHandlers
+                                              .onKeyDown
+                                          }
+                                          onKeyUp={
+                                            unlockCapsMonitor.capsLockHandlers
+                                              .onKeyUp
+                                          }
+                                          onBlur={
+                                            unlockCapsMonitor.capsLockHandlers
+                                              .onBlur
+                                          }
+                                          placeholder="Enter secret password to unlock..."
+                                          aria-label="Secret password to decrypt email"
+                                          className="block w-full min-h-[42px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pl-3.5 pr-10 py-2 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/15"
+                                        />
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setShowUnlockPassword(
+                                              (prev) => !prev
+                                            )
+                                          }
+                                          aria-label={
+                                            showUnlockPassword
+                                              ? 'Hide password'
+                                              : 'Show password'
+                                          }
+                                          className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                                        >
+                                          {showUnlockPassword ? (
+                                            <EyeOff className="h-4 w-4" />
+                                          ) : (
+                                            <Eye className="h-4 w-4" />
+                                          )}
+                                        </button>
+                                      </div>
+                                      <CapsLockWarningBadge
+                                        visible={unlockCapsMonitor.capsLockOn}
                                       />
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          setShowUnlockPassword((prev) => !prev)
-                                        }
-                                        aria-label={
-                                          showUnlockPassword
-                                            ? 'Hide password'
-                                            : 'Show password'
-                                        }
-                                        className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-                                      >
-                                        {showUnlockPassword ? (
-                                          <EyeOff className="h-4 w-4" />
-                                        ) : (
-                                          <Eye className="h-4 w-4" />
-                                        )}
-                                      </button>
                                     </div>
 
                                     <button
@@ -5401,6 +6212,23 @@ export function MailboxHome({
                           </>
                         );
                       })()}
+
+                      {selectedEmail.voiceNote && (
+                        <div
+                          className={`max-w-2xl ${
+                            privacyMode
+                              ? 'blur-sm transition duration-200 group-hover/reading:blur-none'
+                              : 'transition duration-200'
+                          }`}
+                        >
+                          <VoiceNotePlayer
+                            url={selectedEmail.voiceNote.url}
+                            durationSeconds={
+                              selectedEmail.voiceNote.durationSeconds
+                            }
+                          />
+                        </div>
+                      )}
 
                       {selectedEmail.attachments &&
                         selectedEmail.attachments.length > 0 && (
@@ -5581,6 +6409,30 @@ export function MailboxHome({
                         </div>
                       )}
 
+                      {remoteTypingIndicator && (
+                        <div
+                          role="status"
+                          aria-live="polite"
+                          className="max-w-3xl animate-dakbox-slide-up"
+                        >
+                          <div className="inline-flex items-center gap-2.5 rounded-full border border-blue-200/90 dark:border-blue-500/35 bg-blue-50/90 dark:bg-blue-950/40 px-3.5 py-1.5 text-xs font-medium text-blue-800 dark:text-blue-200 shadow-2xs">
+                            <span aria-hidden="true">✍️</span>
+                            <span>
+                              {remoteTypingIndicator.typingName} is typing a
+                              reply...
+                            </span>
+                            <span
+                              aria-hidden="true"
+                              className="inline-flex items-center gap-1"
+                            >
+                              <span className="h-1.5 w-1.5 rounded-full bg-blue-500 animate-bounce [animation-delay:-0.2s]" />
+                              <span className="h-1.5 w-1.5 rounded-full bg-blue-500 animate-bounce [animation-delay:-0.1s]" />
+                              <span className="h-1.5 w-1.5 rounded-full bg-blue-500 animate-bounce" />
+                            </span>
+                          </div>
+                        </div>
+                      )}
+
                       {/* Bottom Reply Trigger or Inline Reply Composer */}
                       {selectedEmail.folder !== 'trash' && (
                         <div
@@ -5670,6 +6522,8 @@ export function MailboxHome({
                                         setReplyDestructDurationSeconds(null);
                                         setReplyVibe('normal');
                                         clearReplyAttachments();
+                                        clearReplyVoiceNote();
+                                        setReplyVoiceUploadProgress(null);
                                         setReplyError(null);
                                         setShowReplyEmojiPicker(false);
                                       }}
@@ -5758,6 +6612,28 @@ export function MailboxHome({
                                     onRemove={handleRemoveReplyAttachment}
                                   />
 
+                                  <VoiceNoteComposerPanel
+                                    status={replyVoiceRecorder.status}
+                                    elapsedSeconds={
+                                      replyVoiceRecorder.elapsedSeconds
+                                    }
+                                    recordedNote={
+                                      replyVoiceRecorder.recordedNote
+                                    }
+                                    recorderError={
+                                      replyVoiceRecorder.recorderError
+                                    }
+                                    uploadProgress={replyVoiceUploadProgress}
+                                    disabled={replySending}
+                                    onStop={replyVoiceRecorder.stopRecording}
+                                    onCancel={
+                                      replyVoiceRecorder.cancelRecording
+                                    }
+                                    onDismissError={
+                                      replyVoiceRecorder.dismissRecorderError
+                                    }
+                                  />
+
                                   {/* Collapsed Quoted Previous Message Preview */}
                                   <div>
                                     <button
@@ -5835,6 +6711,21 @@ export function MailboxHome({
                                         }
                                       />
 
+                                      <VoiceNoteTriggerButton
+                                        status={replyVoiceRecorder.status}
+                                        elapsedSeconds={
+                                          replyVoiceRecorder.elapsedSeconds
+                                        }
+                                        disabled={replySending}
+                                        compact
+                                        onStart={
+                                          replyVoiceRecorder.startRecording
+                                        }
+                                        onStop={
+                                          replyVoiceRecorder.stopRecording
+                                        }
+                                      />
+
                                       <div
                                         className={`relative inline-flex min-h-[38px] items-center rounded-xl border transition-colors ${
                                           replyDestructDurationSeconds !== null
@@ -5906,6 +6797,8 @@ export function MailboxHome({
                                           setReplyDestructDurationSeconds(null);
                                           setReplyVibe('normal');
                                           clearReplyAttachments();
+                                          clearReplyVoiceNote();
+                                          setReplyVoiceUploadProgress(null);
                                           setReplyError(null);
                                           setShowReplyEmojiPicker(false);
                                         }}
@@ -5917,7 +6810,9 @@ export function MailboxHome({
                                         type="submit"
                                         disabled={
                                           replySending ||
-                                          isReplyUploadingAttachments
+                                          isReplyUploadingAttachments ||
+                                          replyVoiceRecorder.status ===
+                                            'recording'
                                         }
                                         className="min-h-[38px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-1.5 text-xs font-semibold text-white shadow-sm shadow-blue-600/20 transition-all hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-70 whitespace-nowrap"
                                       >
@@ -6170,15 +7065,24 @@ export function MailboxHome({
                           emailItem.previousFolder === 'sent');
                       const isUnread = !isSentCopy && !emailItem.isRead;
                       const isSelected = selectedEmail?.id === emailItem.id;
+                      const rowPartyEmail = isSentCopy
+                        ? emailItem.recipientEmail
+                        : emailItem.senderEmail;
+                      const rowDirEntry =
+                        resolveDirectoryEntryForEmail(rowPartyEmail);
                       const avatarName = isSentCopy
-                        ? emailItem.recipientName || emailItem.recipientEmail
-                        : emailItem.senderName || emailItem.senderEmail;
-                      const avatarSeed = isSentCopy
-                        ? emailItem.recipientEmail || avatarName
-                        : emailItem.senderEmail || avatarName;
+                        ? rowDirEntry?.displayName ||
+                          emailItem.recipientName ||
+                          emailItem.recipientEmail
+                        : rowDirEntry?.displayName ||
+                          emailItem.senderName ||
+                          emailItem.senderEmail;
+                      const avatarSeed = rowPartyEmail || avatarName;
                       const primaryParty = isSentCopy
-                        ? `To: ${emailItem.recipientName || emailItem.recipientEmail}`
-                        : emailItem.senderName || emailItem.senderEmail;
+                        ? `To: ${rowDirEntry?.displayName || emailItem.recipientName || emailItem.recipientEmail}`
+                        : rowDirEntry?.displayName ||
+                          emailItem.senderName ||
+                          emailItem.senderEmail;
                       const rowReactions = Object.entries(
                         emailItem.reactions ?? {}
                       ).filter(([, uids]) => uids.length > 0);
@@ -6231,14 +7135,24 @@ export function MailboxHome({
                               />
                             </button>
 
-                            <div
-                              aria-hidden="true"
-                              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full font-display text-xs font-bold shadow-2xs transition-transform duration-150 group-hover:scale-105 ${getAvatarStyle(
-                                avatarSeed
-                              )}`}
+                            <UserHoverCard
+                              email={avatarSeed}
+                              displayName={avatarName}
+                              directoryEntry={rowDirEntry}
+                              isSystemVerified={isVerifiedSystemMail(emailItem)}
+                              disabled={privacyMode}
+                              onSendMail={handleOpenComposeWithRecipient}
                             >
-                              {getInitials(avatarName)}
-                            </div>
+                              <UserAvatar
+                                displayName={avatarName}
+                                email={avatarSeed}
+                                avatarUrl={rowDirEntry?.avatarUrl}
+                                avatarColor={rowDirEntry?.avatarColor}
+                                avatarEmoji={rowDirEntry?.avatarEmoji}
+                                size="sm"
+                                className="transition-transform duration-150 group-hover:scale-105"
+                              />
+                            </UserHoverCard>
 
                             <div
                               className={`min-w-0 flex-1 ${
@@ -6355,6 +7269,14 @@ export function MailboxHome({
                                       className="shrink-0 inline-flex items-center gap-1 rounded-md border border-amber-200/90 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300 whitespace-nowrap"
                                     >
                                       ⏳ Self-destruct
+                                    </span>
+                                  )}
+                                  {emailItem.voiceNote && (
+                                    <span
+                                      title="Voice note attached"
+                                      className="shrink-0 inline-flex items-center gap-1 rounded-md border border-rose-200/90 dark:border-rose-500/30 bg-rose-50 dark:bg-rose-500/15 px-1.5 py-0.5 text-[11px] font-medium text-rose-800 dark:text-rose-300 whitespace-nowrap"
+                                    >
+                                      🎙️ Voice Note
                                     </span>
                                   )}
                                   {emailItem.attachments &&
@@ -6710,7 +7632,11 @@ export function MailboxHome({
         primaryDakBoxEmail={emailAddress}
         senderDisplayName={effectiveDisplayName}
         aliases={userAliases}
-        onClose={() => setComposeOpen(false)}
+        initialRecipient={composeInitialRecipient}
+        onClose={() => {
+          setComposeOpen(false);
+          setComposeInitialRecipient(null);
+        }}
         onEmailSent={handleEmailSent}
         onDraftChange={setHasComposeDraft}
       />
@@ -6719,7 +7645,7 @@ export function MailboxHome({
       {!selectedEmail && !composeOpen && (
         <button
           type="button"
-          onClick={() => setComposeOpen(true)}
+          onClick={() => handleOpenComposeWithRecipient(null)}
           aria-label="Compose new message"
           className="fixed bottom-5 right-5 z-30 flex h-14 w-14 items-center justify-center rounded-full bg-blue-600 text-white shadow-lg shadow-blue-600/30 transition-transform duration-150 hover:bg-blue-700 active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 md:hidden"
         >
@@ -7445,6 +8371,21 @@ export function MailboxHome({
                           </div>
                         </div>
                       )}
+                    {historyModalEmail.originalSnapshot.voiceNote?.url && (
+                      <div className="pt-2 border-t border-emerald-200/70 dark:border-emerald-500/20 space-y-1.5">
+                        <p className="text-[11px] font-semibold uppercase tracking-wider text-emerald-800 dark:text-emerald-300">
+                          Verified Original Voice Note
+                        </p>
+                        <a
+                          href={historyModalEmail.originalSnapshot.voiceNote.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 dark:border-emerald-500/30 bg-white/80 dark:bg-slate-900/80 px-2.5 py-1 text-xs font-medium text-emerald-900 dark:text-emerald-200 hover:bg-emerald-100/80 dark:hover:bg-emerald-500/20"
+                        >
+                          <span>🎙️ Open verified voice note</span>
+                        </a>
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <p className="text-xs italic text-slate-500 dark:text-slate-400">
@@ -7613,8 +8554,12 @@ export function MailboxHome({
         emailAddress={emailAddress}
         effectiveDisplayName={effectiveDisplayName}
         userProfile={userProfile}
+        directoryAvatar={directoryProfile}
         userProfileLoading={userProfileLoading}
         onDisplayNameUpdated={(newName) => {
+          setUserProfile((prev) =>
+            prev ? { ...prev, displayName: newName } : prev
+          );
           if (directoryProfile) {
             onProfileUpdated({
               ...directoryProfile,
@@ -7627,6 +8572,63 @@ export function MailboxHome({
               displayName: newName,
               createdAt: null,
             });
+          }
+          if (emailAddress && emailAddress.endsWith(DAKBOX_DOMAIN)) {
+            setSavedAccounts(
+              upsertSavedAccount({
+                dakboxEmail: emailAddress,
+                displayName: newName,
+                avatarUrl: effectiveAvatarUrl,
+                avatarColor: effectiveAvatarColor,
+                avatarEmoji: effectiveAvatarEmoji,
+              })
+            );
+          }
+        }}
+        onAvatarUpdated={(avatar) => {
+          setUserProfile((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  avatarUrl: avatar.avatarUrl,
+                  avatarColor: avatar.avatarColor,
+                  avatarEmoji: avatar.avatarEmoji,
+                }
+              : prev
+          );
+          const nextDirEntry: UserDirectoryEntry = directoryProfile
+            ? {
+                ...directoryProfile,
+                avatarUrl: avatar.avatarUrl,
+                avatarColor: avatar.avatarColor,
+                avatarEmoji: avatar.avatarEmoji,
+              }
+            : {
+                uid: firebaseUser.uid,
+                email: emailAddress,
+                displayName: effectiveDisplayName,
+                avatarUrl: avatar.avatarUrl,
+                avatarColor: avatar.avatarColor,
+                avatarEmoji: avatar.avatarEmoji,
+                createdAt: null,
+              };
+          onProfileUpdated(nextDirEntry);
+          if (emailAddress) {
+            setDirectoryCache((prev) => ({
+              ...prev,
+              [emailAddress.trim().toLowerCase()]: nextDirEntry,
+            }));
+            if (emailAddress.endsWith(DAKBOX_DOMAIN)) {
+              setSavedAccounts(
+                upsertSavedAccount({
+                  dakboxEmail: emailAddress,
+                  displayName: effectiveDisplayName,
+                  avatarUrl: avatar.avatarUrl,
+                  avatarColor: avatar.avatarColor,
+                  avatarEmoji: avatar.avatarEmoji,
+                })
+              );
+            }
           }
         }}
         onClose={() => setSecurityModalOpen(false)}

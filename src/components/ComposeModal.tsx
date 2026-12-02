@@ -17,6 +17,7 @@ import {
   EMAIL_VIBE_OPTIONS,
   EmailAttachment,
   EmailVibe,
+  EmailVoiceNote,
 } from '../types/email';
 import {
   isSupportedImageFile,
@@ -27,10 +28,13 @@ import {
 } from '../utils/attachments';
 import { AttachFileButton, AttachmentChipsList } from './AttachmentCards';
 import {
+  AvailabilityStatus,
   buildDakBoxEmail,
   DAKBOX_DOMAIN,
   generateEmailProof,
+  getAvailabilityStatusOption,
   isReservedDakBoxEmail,
+  normalizeAvailabilityStatus,
   normalizeUsernameInput,
   SYSTEM_VERIFY_EMAIL,
   UserDirectoryEntry,
@@ -40,11 +44,21 @@ import {
   ENCRYPTED_PLACEHOLDER_BODY,
   encryptEmailBody,
 } from '../utils/emailCrypto';
+import { uploadVoiceNoteToCloudinary } from '../utils/voiceNotes';
+import {
+  useVoiceRecorder,
+  VoiceNoteComposerPanel,
+  VoiceNoteTriggerButton,
+} from './VoiceNoteControls';
 import {
   handleFirestoreError,
   isPermissionError,
   OperationType,
 } from '../utils/firestoreErrors';
+import {
+  CapsLockWarningBadge,
+  useCapsLockMonitor,
+} from './CapsLockWarning';
 
 export interface SentEmailPayload {
   sentId: string;
@@ -64,6 +78,7 @@ interface ComposeModalProps {
   primaryDakBoxEmail: string;
   senderDisplayName: string;
   aliases?: string[];
+  initialRecipient?: string | null;
   onClose: () => void;
   onEmailSent: (payload: SentEmailPayload) => void;
   onDraftChange?: (hasDraft: boolean) => void;
@@ -178,6 +193,7 @@ export function ComposeModal({
   primaryDakBoxEmail,
   senderDisplayName,
   aliases = [],
+  initialRecipient,
   onClose,
   onEmailSent,
   onDraftChange,
@@ -201,13 +217,23 @@ export function ComposeModal({
   const [isEncrypted, setIsEncrypted] = useState(false);
   const [secretPassword, setSecretPassword] = useState('');
   const [showSecretPassword, setShowSecretPassword] = useState(false);
+  const secretCapsMonitor = useCapsLockMonitor();
   const [passwordHint, setPasswordHint] = useState('');
   const [antiCapture, setAntiCapture] = useState(false);
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  const voiceRecorder = useVoiceRecorder();
+  const [voiceUploadProgress, setVoiceUploadProgress] = useState<number | null>(
+    null
+  );
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [fatalError, setFatalError] = useState<Error | null>(null);
+  const [recipientAvailability, setRecipientAvailability] = useState<{
+    email: string;
+    displayName: string;
+    status: AvailabilityStatus;
+  } | null>(null);
 
   const hydratedUidRef = useRef<string | null>(null);
   const recipientInputRef = useRef<HTMLInputElement | null>(null);
@@ -327,8 +353,11 @@ export function ComposeModal({
 
   useEffect(() => {
     if (!isOpen) return;
+    if (initialRecipient && initialRecipient.trim()) {
+      setRecipientInput(initialRecipient.trim().toLowerCase());
+    }
     const id = window.requestAnimationFrame(() => {
-      if (!recipientInput.trim()) {
+      if (!recipientInput.trim() && !(initialRecipient && initialRecipient.trim())) {
         recipientInputRef.current?.focus();
       } else {
         textareaRef.current?.focus();
@@ -337,7 +366,7 @@ export function ComposeModal({
     return () => window.cancelAnimationFrame(id);
     // Focus only when opening
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen]);
+  }, [isOpen, initialRecipient]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -382,6 +411,65 @@ export function ComposeModal({
       setFromEmail(primaryEmail);
     }
   }, [isOpen, fromEmail, primaryEmail, safeAliases]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setRecipientAvailability(null);
+      return;
+    }
+
+    const trimmed = recipientInput.trim().toLowerCase();
+    if (
+      !trimmed ||
+      (trimmed.includes('@') && !trimmed.endsWith(DAKBOX_DOMAIN)) ||
+      validateUsername(trimmed) !== null
+    ) {
+      setRecipientAvailability(null);
+      return;
+    }
+
+    const cleanLocal = normalizeUsernameInput(trimmed);
+    const lookupEmail = trimmed.includes('@')
+      ? trimmed
+      : buildDakBoxEmail(cleanLocal);
+
+    if (!lookupEmail || isReservedDakBoxEmail(lookupEmail)) {
+      setRecipientAvailability(null);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const snap = await getDoc(doc(db, 'user_directory', lookupEmail));
+        if (cancelled) return;
+        if (!snap.exists()) {
+          setRecipientAvailability(null);
+          return;
+        }
+        const data = snap.data() as UserDirectoryEntry;
+        const status = normalizeAvailabilityStatus(data.availabilityStatus);
+        if (status === 'available') {
+          setRecipientAvailability(null);
+          return;
+        }
+        setRecipientAvailability({
+          email: lookupEmail,
+          displayName: (data.displayName || lookupEmail).trim(),
+          status,
+        });
+      } catch {
+        if (!cancelled) {
+          setRecipientAvailability(null);
+        }
+      }
+    }, 300);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [isOpen, recipientInput]);
 
   if (!isOpen) return null;
 
@@ -439,6 +527,9 @@ export function ComposeModal({
 
   const handleClosePreserveDraft = () => {
     if (sending) return;
+    if (voiceRecorder.status === 'recording') {
+      voiceRecorder.stopRecording();
+    }
     setError(null);
     setShowEmojiPicker(false);
     onClose();
@@ -565,6 +656,9 @@ export function ComposeModal({
       }
     });
     setAttachments([]);
+    voiceRecorder.clearVoiceNote();
+    setVoiceUploadProgress(null);
+    setRecipientAvailability(null);
     removeStoredDraft(currentUser.uid);
     onDraftChange?.(false);
     onClose();
@@ -574,6 +668,11 @@ export function ComposeModal({
     e.preventDefault();
     if (sending) return;
     setError(null);
+
+    if (voiceRecorder.status === 'recording') {
+      setError('Please stop your voice recording before sending.');
+      return;
+    }
 
     if (isUploadingAttachments) {
       setError('Please wait for your attachments to finish uploading before sending.');
@@ -607,8 +706,9 @@ export function ComposeModal({
       return;
     }
 
-    if (!body.trim()) {
-      setError('Please write a message before sending.');
+    const hasVoiceNote = Boolean(voiceRecorder.recordedNote);
+    if (!body.trim() && !hasVoiceNote) {
+      setError('Please write a message or record a voice note before sending.');
       return;
     }
 
@@ -623,7 +723,10 @@ export function ComposeModal({
       : buildDakBoxEmail(cleanLocal);
 
     const cleanSubject = subject.trim().slice(0, SUBJECT_MAX_LENGTH);
-    const cleanBody = body.slice(0, BODY_MAX_LENGTH);
+    const cleanBody = (body.trim() ? body : '🎙️ Voice Note').slice(
+      0,
+      BODY_MAX_LENGTH
+    );
     const cleanPasswordHint = passwordHint
       .trim()
       .slice(0, PASSWORD_HINT_MAX_LENGTH);
@@ -724,6 +827,28 @@ export function ComposeModal({
       }
     }
 
+    let uploadedVoiceNote: EmailVoiceNote | null = null;
+    if (voiceRecorder.recordedNote) {
+      try {
+        setVoiceUploadProgress(0);
+        uploadedVoiceNote = await uploadVoiceNoteToCloudinary(
+          voiceRecorder.recordedNote.blob,
+          voiceRecorder.recordedNote.extension,
+          voiceRecorder.recordedNote.durationSeconds,
+          (percent) => setVoiceUploadProgress(percent)
+        );
+      } catch (err) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to upload voice note to Cloudinary. Please try again.'
+        );
+        setVoiceUploadProgress(null);
+        setSending(false);
+        return;
+      }
+    }
+
     let proof;
     try {
       proof = await generateEmailProof({
@@ -735,9 +860,11 @@ export function ComposeModal({
         ...(encryptedFields.encryptedPayload
           ? { encryptedPayload: encryptedFields.encryptedPayload }
           : {}),
+        ...(uploadedVoiceNote ? { voiceNoteUrl: uploadedVoiceNote.url } : {}),
       });
     } catch {
       setError('Unable to generate cryptographic proof for this message.');
+      setVoiceUploadProgress(null);
       setSending(false);
       return;
     }
@@ -748,6 +875,9 @@ export function ComposeModal({
       completedAttachments.length > 0
         ? { attachments: completedAttachments }
         : {};
+    const voiceNoteFields = uploadedVoiceNote
+      ? { voiceNote: uploadedVoiceNote }
+      : {};
 
     const batch = writeBatch(db);
     batch.set(senderDocRef, {
@@ -763,6 +893,7 @@ export function ComposeModal({
       subject: cleanSubject,
       body: bodyForStorage,
       ...attachmentFields,
+      ...voiceNoteFields,
       isRead: false,
       isStarred: false,
       type: 'user_mail',
@@ -789,6 +920,7 @@ export function ComposeModal({
       subject: cleanSubject,
       body: bodyForStorage,
       ...attachmentFields,
+      ...voiceNoteFields,
       isRead: false,
       isStarred: false,
       type: 'user_mail',
@@ -814,6 +946,7 @@ export function ComposeModal({
         }
       }
       setError('Could not send your message. Please try again.');
+      setVoiceUploadProgress(null);
       setSending(false);
       return;
     }
@@ -849,6 +982,9 @@ export function ComposeModal({
       }
     });
     setAttachments([]);
+    voiceRecorder.clearVoiceNote();
+    setVoiceUploadProgress(null);
+    setRecipientAvailability(null);
     setShowEmojiPicker(false);
     setError(null);
     setSending(false);
@@ -979,6 +1115,29 @@ export function ComposeModal({
                   </span>
                 )}
               </div>
+
+              {recipientAvailability &&
+                recipientAvailability.status !== 'available' &&
+                (() => {
+                  const statusOpt = getAvailabilityStatusOption(
+                    recipientAvailability.status
+                  );
+                  return (
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      className="mt-2 flex items-start gap-2 rounded-xl border border-amber-200/90 dark:border-amber-500/35 bg-amber-50/90 dark:bg-amber-950/35 px-3.5 py-2 text-xs font-medium text-amber-900 dark:text-amber-200 animate-dakbox-slide-up"
+                    >
+                      <span aria-hidden="true" className="shrink-0 leading-4">
+                        {statusOpt.emoji}
+                      </span>
+                      <span>
+                        Note: {recipientAvailability.displayName} is currently{' '}
+                        {statusOpt.label} — replies may be delayed.
+                      </span>
+                    </div>
+                  );
+                })()}
             </div>
 
             <div>
@@ -1081,6 +1240,21 @@ export function ComposeModal({
               onRemove={handleRemoveAttachment}
             />
 
+            <VoiceNoteComposerPanel
+              status={voiceRecorder.status}
+              elapsedSeconds={voiceRecorder.elapsedSeconds}
+              recordedNote={voiceRecorder.recordedNote}
+              recorderError={voiceRecorder.recorderError}
+              uploadProgress={voiceUploadProgress}
+              disabled={sending}
+              onStop={voiceRecorder.stopRecording}
+              onCancel={() => {
+                voiceRecorder.cancelRecording();
+                setVoiceUploadProgress(null);
+              }}
+              onDismissError={voiceRecorder.dismissRecorderError}
+            />
+
             {/* Advanced Privacy & Encryption Controls */}
             <div className="space-y-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3.5">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -1173,6 +1347,9 @@ export function ComposeModal({
                           setSecretPassword(e.target.value);
                           if (error) setError(null);
                         }}
+                        onKeyDown={secretCapsMonitor.capsLockHandlers.onKeyDown}
+                        onKeyUp={secretCapsMonitor.capsLockHandlers.onKeyUp}
+                        onBlur={secretCapsMonitor.capsLockHandlers.onBlur}
                         placeholder="Enter unlock password"
                         className="block w-full min-h-[38px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pl-3 pr-9 py-1.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/15"
                       />
@@ -1193,6 +1370,9 @@ export function ComposeModal({
                         )}
                       </button>
                     </div>
+                    <CapsLockWarningBadge
+                      visible={secretCapsMonitor.capsLockOn}
+                    />
                   </div>
                   <div>
                     <label
@@ -1268,6 +1448,14 @@ export function ComposeModal({
                 onFilesSelected={handleFilesSelected}
               />
 
+              <VoiceNoteTriggerButton
+                status={voiceRecorder.status}
+                elapsedSeconds={voiceRecorder.elapsedSeconds}
+                disabled={sending}
+                onStart={() => void voiceRecorder.startRecording()}
+                onStop={voiceRecorder.stopRecording}
+              />
+
               <div
                 className={`relative inline-flex min-h-[40px] items-center rounded-xl border transition-colors ${
                   destructDurationSeconds !== null
@@ -1326,7 +1514,11 @@ export function ComposeModal({
               </button>
               <button
                 type="submit"
-                disabled={sending || isUploadingAttachments}
+                disabled={
+                  sending ||
+                  isUploadingAttachments ||
+                  voiceRecorder.status === 'recording'
+                }
                 className="min-h-[40px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 sm:px-5 py-2 text-xs sm:text-sm font-semibold text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap shrink-0"
               >
                 {sending ? (

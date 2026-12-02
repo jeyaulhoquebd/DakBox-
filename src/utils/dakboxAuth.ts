@@ -2,7 +2,8 @@ import { Timestamp } from 'firebase/firestore';
 
 export const DAKBOX_DOMAIN = '@dakbox.com';
 export const SYSTEM_VERIFY_EMAIL = 'verify@dakbox.com';
-export const RESERVED_LOCAL_PARTS = ['verify'] as const;
+export const SYSTEM_SECURITY_EMAIL = 'security@dakbox.com';
+export const RESERVED_LOCAL_PARTS = ['verify', 'security'] as const;
 export const DISPLAY_NAME_MAX_LENGTH = 80;
 export const FIRST_NAME_MAX_LENGTH = 40;
 export const LAST_NAME_MAX_LENGTH = 40;
@@ -42,6 +43,75 @@ export const MONTH_OPTIONS = [
   { value: 12, label: 'December' },
 ] as const;
 
+export type AvailabilityStatus = 'available' | 'busy' | 'sleeping' | 'vacation';
+
+export interface AvailabilityStatusOption {
+  value: AvailabilityStatus;
+  emoji: string;
+  label: string;
+  menuLabel: string;
+}
+
+export const AVAILABILITY_STATUS_OPTIONS: readonly AvailabilityStatusOption[] = [
+  {
+    value: 'available',
+    emoji: '🟢',
+    label: 'Available',
+    menuLabel: 'Available 🟢',
+  },
+  {
+    value: 'busy',
+    emoji: '📚',
+    label: 'Busy / Studying',
+    menuLabel: 'Busy / Studying 📚',
+  },
+  {
+    value: 'sleeping',
+    emoji: '😴',
+    label: 'Sleeping',
+    menuLabel: 'Sleeping 😴',
+  },
+  {
+    value: 'vacation',
+    emoji: '🏖️',
+    label: 'On Vacation',
+    menuLabel: 'On Vacation 🏖️',
+  },
+] as const;
+
+export function normalizeAvailabilityStatus(raw: unknown): AvailabilityStatus {
+  if (
+    raw === 'available' ||
+    raw === 'busy' ||
+    raw === 'sleeping' ||
+    raw === 'vacation'
+  ) {
+    return raw;
+  }
+  return 'available';
+}
+
+export function getAvailabilityStatusOption(
+  raw: unknown
+): AvailabilityStatusOption {
+  const status = normalizeAvailabilityStatus(raw);
+  return (
+    AVAILABILITY_STATUS_OPTIONS.find((opt) => opt.value === status) ??
+    AVAILABILITY_STATUS_OPTIONS[0]
+  );
+}
+
+export function buildTypingPairId(
+  uidA: string,
+  uidB: string
+): { pairId: string; participants: [string, string] } {
+  const sorted = [uidA, uidB].sort();
+  return {
+    pairId: sorted.join('_'),
+    participants: [sorted[0], sorted[1]],
+  };
+}
+
 export interface UserDirectoryEntry {
   uid: string;
   email: string;
@@ -49,6 +119,10 @@ export interface UserDirectoryEntry {
   authEmail?: string;
   pendingAuthEmail?: string;
   isAlias?: boolean;
+  availabilityStatus?: AvailabilityStatus;
+  avatarUrl?: string | null;
+  avatarColor?: string | null;
+  avatarEmoji?: string | null;
   createdAt?: Timestamp | null;
 }
 
@@ -68,6 +142,10 @@ export interface UserProfile {
   recoveryGmailVerified?: boolean;
   recoveryGmailVerifiedAt?: Timestamp | null;
   recoveryKeyHash?: string;
+  availabilityStatus?: AvailabilityStatus;
+  avatarUrl?: string | null;
+  avatarColor?: string | null;
+  avatarEmoji?: string | null;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
@@ -121,9 +199,10 @@ export function isVerifiedSystemMail(email: {
   type?: string;
   senderEmail?: string;
 }): boolean {
+  const sender = (email.senderEmail || '').trim().toLowerCase();
   return (
     email.type === 'system_verify' &&
-    (email.senderEmail || '').trim().toLowerCase() === SYSTEM_VERIFY_EMAIL
+    (sender === SYSTEM_VERIFY_EMAIL || sender === SYSTEM_SECURITY_EMAIL)
   );
 }
 
@@ -327,9 +406,141 @@ export function generateUsernameCandidates(
   return uniqueValid;
 }
 
+export interface PasswordContext {
+  firstName?: string;
+  lastName?: string;
+  username?: string;
+}
+
+const COMMON_WEAK_PASSWORDS = new Set<string>([
+  '12345678',
+  '123456789',
+  '1234567890',
+  '00000000',
+  '11111111',
+  '22222222',
+  '87654321',
+  'password',
+  'password1',
+  'password12',
+  'password123',
+  'password1234',
+  'passw0rd',
+  'p@ssword',
+  'p@ssw0rd',
+  'qwerty123',
+  'qwerty1234',
+  'qwertyuiop',
+  '1q2w3e4r',
+  '1qaz2wsx',
+  'zaq12wsx',
+  'admin123',
+  'admin1234',
+  'letmein1',
+  'letmein123',
+  'welcome1',
+  'welcome123',
+  'iloveyou',
+  'iloveyou1',
+  'abc12345',
+  'abcd1234',
+  'dakbox123',
+  'dakbox1234',
+  'monkey123',
+  'dragon123',
+  'baseball1',
+  'football1',
+  'sunshine1',
+  'princess1',
+  'superman1',
+  'batman123',
+  'trustno1',
+  'test1234',
+  'changeme',
+  'changeme1',
+  'pass1234',
+]);
+
+const WEAK_BASE_WORDS = new Set<string>([
+  'password',
+  'passw0rd',
+  'qwerty',
+  'qwertyuiop',
+  'admin',
+  'welcome',
+  'letmein',
+  'iloveyou',
+  'dakbox',
+  'changeme',
+  'trustno',
+  'football',
+  'baseball',
+  'princess',
+  'sunshine',
+  'monkey',
+  'dragon',
+  'superman',
+  'batman',
+  'abcdef',
+  'abcd',
+  'test',
+  'pass',
+]);
+
+export function getSmartWeakPasswordError(
+  password: string,
+  context?: PasswordContext
+): string | null {
+  if (!password) return null;
+  const lower = password.toLowerCase();
+
+  if (COMMON_WEAK_PASSWORDS.has(lower)) {
+    return 'This password is too common and easy to guess (e.g., "password", "12345678", "qwerty123"). Choose a unique password.';
+  }
+
+  const alphaPrefixMatch = lower.match(/^([a-z0-9]+?)[0-9!@#$%^&*._-]*$/);
+  if (alphaPrefixMatch && WEAK_BASE_WORDS.has(alphaPrefixMatch[1])) {
+    return 'This password is based on a very common word and is easy to guess. Choose a more unique password.';
+  }
+
+  if (/^(.)\1+$/.test(lower) || /^(0123456789|1234567890|abcdefgh)/i.test(lower)) {
+    return 'Simple repeated or sequential passwords are blocked. Choose a more unique password.';
+  }
+
+  if (context) {
+    const cleanFirst = (context.firstName || '').trim();
+    if (cleanFirst.length >= 3 && lower.includes(cleanFirst.toLowerCase())) {
+      return `Password cannot contain your first name ("${cleanFirst}").`;
+    }
+
+    const cleanLast = (context.lastName || '').trim();
+    if (cleanLast.length >= 3 && lower.includes(cleanLast.toLowerCase())) {
+      return `Password cannot contain your last name ("${cleanLast}").`;
+    }
+
+    const cleanUsername = normalizeUsernameInput(context.username || '');
+    if (cleanUsername.length >= 3) {
+      if (lower.includes(cleanUsername)) {
+        return `Password cannot contain your DakBox username ("${cleanUsername}").`;
+      }
+      const usernameParts = cleanUsername
+        .split(/[._-]+/)
+        .filter((part) => part.length >= 3);
+      for (const part of usernameParts) {
+        if (lower.includes(part)) {
+          return `Password cannot contain part of your DakBox username ("${part}").`;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
 export interface PasswordStrengthResult {
   score: 0 | 1 | 2 | 3;
   label: 'Weak' | 'Medium' | 'Strong';
+  weakReason: string | null;
   checks: {
     minLength: boolean;
     hasUppercase: boolean;
@@ -337,21 +548,28 @@ export interface PasswordStrengthResult {
     hasCaseMix: boolean;
     hasNumber: boolean;
     hasSymbol: boolean;
+    notCommonOrPersonal: boolean;
   };
 }
 
-export function evaluatePasswordStrength(password: string): PasswordStrengthResult {
+export function evaluatePasswordStrength(
+  password: string,
+  context?: PasswordContext
+): PasswordStrengthResult {
   const minLength = password.length >= 8;
   const hasUppercase = /[A-Z]/.test(password);
   const hasLowercase = /[a-z]/.test(password);
   const hasCaseMix = hasUppercase && hasLowercase;
   const hasNumber = /\d/.test(password);
   const hasSymbol = /[^a-zA-Z0-9]/.test(password);
+  const weakReason = getSmartWeakPasswordError(password, context);
+  const notCommonOrPersonal = password.length > 0 && weakReason === null;
 
   if (!password) {
     return {
       score: 0,
       label: 'Weak',
+      weakReason: null,
       checks: {
         minLength,
         hasUppercase,
@@ -359,11 +577,13 @@ export function evaluatePasswordStrength(password: string): PasswordStrengthResu
         hasCaseMix,
         hasNumber,
         hasSymbol,
+        notCommonOrPersonal: false,
       },
     };
   }
 
-  const meetsPolicy = minLength && hasUppercase && hasLowercase && hasNumber;
+  const meetsPolicy =
+    minLength && hasUppercase && hasLowercase && hasNumber && notCommonOrPersonal;
   const criteriaCount = [hasCaseMix, hasNumber, hasSymbol, password.length >= 12].filter(
     Boolean
   ).length;
@@ -372,6 +592,7 @@ export function evaluatePasswordStrength(password: string): PasswordStrengthResu
     return {
       score: 1,
       label: 'Weak',
+      weakReason,
       checks: {
         minLength,
         hasUppercase,
@@ -379,6 +600,7 @@ export function evaluatePasswordStrength(password: string): PasswordStrengthResu
         hasCaseMix,
         hasNumber,
         hasSymbol,
+        notCommonOrPersonal,
       },
     };
   }
@@ -387,6 +609,7 @@ export function evaluatePasswordStrength(password: string): PasswordStrengthResu
     return {
       score: 2,
       label: 'Medium',
+      weakReason: null,
       checks: {
         minLength,
         hasUppercase,
@@ -394,6 +617,7 @@ export function evaluatePasswordStrength(password: string): PasswordStrengthResu
         hasCaseMix,
         hasNumber,
         hasSymbol,
+        notCommonOrPersonal,
       },
     };
   }
@@ -401,6 +625,7 @@ export function evaluatePasswordStrength(password: string): PasswordStrengthResu
   return {
     score: 3,
     label: 'Strong',
+    weakReason: null,
     checks: {
       minLength,
       hasUppercase,
@@ -408,22 +633,34 @@ export function evaluatePasswordStrength(password: string): PasswordStrengthResu
       hasCaseMix,
       hasNumber,
       hasSymbol,
+      notCommonOrPersonal,
     },
   };
 }
 
-export function isStrongPasswordValid(password: string): boolean {
-  const { checks } = evaluatePasswordStrength(password);
+export function isStrongPasswordValid(
+  password: string,
+  context?: PasswordContext
+): boolean {
+  const { checks } = evaluatePasswordStrength(password, context);
   return (
     checks.minLength &&
     checks.hasUppercase &&
     checks.hasLowercase &&
-    checks.hasNumber
+    checks.hasNumber &&
+    checks.notCommonOrPersonal
   );
 }
 
-export function validateStrongPassword(password: string): string | null {
-  const { checks } = evaluatePasswordStrength(password);
+export function validateStrongPassword(
+  password: string,
+  context?: PasswordContext
+): string | null {
+  const smartError = getSmartWeakPasswordError(password, context);
+  if (smartError) {
+    return smartError;
+  }
+  const { checks } = evaluatePasswordStrength(password, context);
   if (!checks.minLength) {
     return 'Password must be at least 8 characters long.';
   }
@@ -654,6 +891,7 @@ export async function generateEmailProof(params: {
   sentAt?: number;
   attachments?: Array<{ name: string; url: string }>;
   encryptedPayload?: { ciphertext: string; iv: string; salt: string };
+  voiceNoteUrl?: string;
 }): Promise<{
   proofHash: string;
   originalSnapshot: {
@@ -662,6 +900,7 @@ export async function generateEmailProof(params: {
     sentAt: number;
     attachments?: Array<{ name: string; url: string }>;
     encryptedPayload?: { ciphertext: string; iv: string; salt: string };
+    voiceNote?: { url: string };
   };
   editHistory: [];
 }> {
@@ -680,13 +919,18 @@ export async function generateEmailProof(params: {
         salt: params.encryptedPayload.salt,
       }
     : undefined;
+  const snapshotVoiceNote =
+    params.voiceNoteUrl && params.voiceNoteUrl.trim()
+      ? { url: params.voiceNoteUrl.trim() }
+      : undefined;
   const attachmentSignature = snapshotAttachments
     ? JSON.stringify(snapshotAttachments)
     : '';
   const encryptedSignature = snapshotEncryptedPayload
     ? JSON.stringify(snapshotEncryptedPayload)
     : '';
-  const payload = `${params.senderEmail}${params.recipientEmail}${params.subject}${params.body}${sentAt}${attachmentSignature}${encryptedSignature}`;
+  const voiceNoteSignature = snapshotVoiceNote ? snapshotVoiceNote.url : '';
+  const payload = `${params.senderEmail}${params.recipientEmail}${params.subject}${params.body}${sentAt}${attachmentSignature}${encryptedSignature}${voiceNoteSignature}`;
   if (typeof window === 'undefined' || !window.crypto?.subtle) {
     throw new Error(
       'Web Crypto API is unavailable in this browser to generate a tamper-proof message signature.'
@@ -710,6 +954,7 @@ export async function generateEmailProof(params: {
       ...(snapshotEncryptedPayload
         ? { encryptedPayload: snapshotEncryptedPayload }
         : {}),
+      ...(snapshotVoiceNote ? { voiceNote: snapshotVoiceNote } : {}),
     },
     editHistory: [],
   };

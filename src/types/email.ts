@@ -44,12 +44,22 @@ export interface EncryptedPayload {
   salt: string;
 }
 
+export interface EmailVoiceNote {
+  url: string;
+  durationSeconds: number;
+}
+
+export interface EmailSnapshotVoiceNote {
+  url: string;
+}
+
 export interface EmailOriginalSnapshot {
   subject: string;
   body: string;
   sentAt: number;
   attachments?: EmailSnapshotAttachment[];
   encryptedPayload?: EncryptedPayload;
+  voiceNote?: EmailSnapshotVoiceNote;
 }
 
 export interface EmailEditHistoryEntry {
@@ -84,6 +94,7 @@ export interface DakBoxEmail {
   proofHash?: string;
   originalSnapshot?: EmailOriginalSnapshot | null;
   attachments?: EmailAttachment[];
+  voiceNote?: EmailVoiceNote | null;
   editHistory?: EmailEditHistoryEntry[];
   destructDurationSeconds?: DestructDurationSeconds | null;
   expiresAt?: Date | null;

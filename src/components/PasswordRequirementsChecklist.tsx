@@ -1,17 +1,22 @@
 import React from 'react';
-import { Check, Circle } from 'lucide-react';
-import { evaluatePasswordStrength } from '../utils/dakboxAuth';
+import { AlertTriangle, Check, Circle } from 'lucide-react';
+import {
+  evaluatePasswordStrength,
+  PasswordContext,
+} from '../utils/dakboxAuth';
 
 interface PasswordRequirementsChecklistProps {
   password: string;
+  passwordContext?: PasswordContext;
   showStrengthBar?: boolean;
 }
 
 export function PasswordRequirementsChecklist({
   password,
+  passwordContext,
   showStrengthBar = true,
 }: PasswordRequirementsChecklistProps) {
-  const strength = evaluatePasswordStrength(password);
+  const strength = evaluatePasswordStrength(password, passwordContext);
   const { checks } = strength;
 
   const requirements = [
@@ -19,6 +24,11 @@ export function PasswordRequirementsChecklist({
     { label: '1 uppercase letter (A-Z)', met: checks.hasUppercase },
     { label: '1 lowercase letter (a-z)', met: checks.hasLowercase },
     { label: '1 number (0-9)', met: checks.hasNumber },
+    {
+      label: 'Not a common password or your name/username',
+      met: checks.notCommonOrPersonal,
+      spanFull: true,
+    },
   ];
 
   return (
@@ -26,7 +36,9 @@ export function PasswordRequirementsChecklist({
       {showStrengthBar && (
         <>
           <div className="flex items-center justify-between text-xs">
-            <span className="font-medium text-slate-600 dark:text-slate-300">Password requirements</span>
+            <span className="font-medium text-slate-600 dark:text-slate-300">
+              Password requirements
+            </span>
             {password.length > 0 && (
               <span
                 className={`font-semibold ${
@@ -72,6 +84,8 @@ export function PasswordRequirementsChecklist({
           <li
             key={item.label}
             className={`inline-flex items-center gap-1.5 transition-colors ${
+              item.spanFull ? 'sm:col-span-2' : ''
+            } ${
               item.met
                 ? 'font-medium text-emerald-700 dark:text-emerald-400'
                 : 'text-slate-500 dark:text-slate-400'
@@ -86,6 +100,16 @@ export function PasswordRequirementsChecklist({
           </li>
         ))}
       </ul>
+
+      {strength.weakReason && (
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-lg border border-red-200 dark:border-red-800/70 bg-red-50/90 dark:bg-red-950/45 px-3 py-2 text-xs font-medium text-red-800 dark:text-red-200"
+        >
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-600 dark:text-red-400" />
+          <span>{strength.weakReason}</span>
+        </div>
+      )}
     </div>
   );
 }

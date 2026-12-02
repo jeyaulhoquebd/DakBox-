@@ -45,6 +45,32 @@
           "type": "boolean",
           "description": "True when this directory entry is a user-generated burner alias."
         },
+        "availabilityStatus": {
+          "type": "string",
+          "description": "Live user availability status displayed to senders before composing.",
+          "enum": ["available", "busy", "sleeping", "vacation"]
+        },
+        "avatarUrl": {
+          "type": "string",
+          "format": "uri",
+          "description": "Optional Cloudinary URL of the user's compressed profile photo.",
+          "minLength": 30,
+          "maxLength": 1000,
+          "pattern": "^https://res\\.cloudinary\\.com/c30gd0wd/.+$"
+        },
+        "avatarColor": {
+          "type": "string",
+          "description": "Optional hex background color for the user's avatar badge.",
+          "minLength": 7,
+          "maxLength": 7,
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "avatarEmoji": {
+          "type": "string",
+          "description": "Optional custom emoji displayed on the user's avatar badge.",
+          "minLength": 0,
+          "maxLength": 32
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -151,6 +177,32 @@
           "maxLength": 64,
           "pattern": "^[a-f0-9]{64}$"
         },
+        "availabilityStatus": {
+          "type": "string",
+          "description": "User's current live availability status.",
+          "enum": ["available", "busy", "sleeping", "vacation"]
+        },
+        "avatarUrl": {
+          "type": "string",
+          "format": "uri",
+          "description": "Optional Cloudinary URL of the user's compressed profile photo.",
+          "minLength": 30,
+          "maxLength": 1000,
+          "pattern": "^https://res\\.cloudinary\\.com/c30gd0wd/.+$"
+        },
+        "avatarColor": {
+          "type": "string",
+          "description": "Optional hex background color for the user's avatar badge.",
+          "minLength": 7,
+          "maxLength": 7,
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "avatarEmoji": {
+          "type": "string",
+          "description": "Optional custom emoji displayed on the user's avatar badge.",
+          "minLength": 0,
+          "maxLength": 32
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -159,7 +211,7 @@
         "updatedAt": {
           "type": "string",
           "format": "date-time",
-          "description": "Server timestamp when the profile, aliases, or Vault PIN was last updated."
+          "description": "Server timestamp when the profile, aliases, availability status, or Vault PIN was last updated."
         }
       },
       "required": [
@@ -314,11 +366,15 @@
         },
         "originalSnapshot": {
           "type": "object",
-          "description": "Immutable original message snapshot ({ subject, body, sentAt, attachments? }) captured at send/reply time."
+          "description": "Immutable original message snapshot ({ subject, body, sentAt, attachments?, encryptedPayload?, voiceNote? }) captured at send/reply time."
         },
         "attachments": {
           "type": "array",
           "description": "Optional list of up to 3 Cloudinary-hosted image or document attachments ({ name, url, publicId, resourceType, size, format, isImage })."
+        },
+        "voiceNote": {
+          "type": "object",
+          "description": "Optional Cloudinary-hosted recorded voice note ({ url, durationSeconds })."
         },
         "editHistory": {
           "type": "array",
@@ -415,6 +471,67 @@
         }
       },
       "required": ["email", "method", "status", "requestedAt"]
+    },
+    "TypingIndicator": {
+      "title": "TypingIndicator",
+      "description": "Ephemeral real-time typing reply indicator scoped to a deterministic pairId between two users.",
+      "type": "object",
+      "properties": {
+        "typingUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user currently typing (or empty string when cleared).",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "typingName": {
+          "type": "string",
+          "description": "Display name of the user currently typing.",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "emailSubject": {
+          "type": "string",
+          "description": "Subject of the email thread being replied to.",
+          "minLength": 0,
+          "maxLength": 200
+        },
+        "participants": {
+          "type": "array",
+          "description": "Sorted 2-element array of Firebase Auth UIDs participating in the thread."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest typing heartbeat or clear event."
+        }
+      },
+      "required": ["typingUid", "typingName", "participants", "updatedAt"]
+    },
+    "LoginHistoryEntry": {
+      "title": "LoginHistoryEntry",
+      "description": "Sign-in device history entry stored under users/{uid}/login_history/{logId}, strictly scoped to the owning user.",
+      "type": "object",
+      "properties": {
+        "deviceLabel": {
+          "type": "string",
+          "description": "Friendly browser and OS label parsed from navigator.userAgent (e.g., Chrome on Windows).",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "deviceId": {
+          "type": "string",
+          "description": "Persistent client device identifier stored in localStorage (dakbox_device_id).",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "loggedInAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the sign-in occurred."
+        }
+      },
+      "required": ["deviceLabel", "deviceId", "loggedInAt"]
     }
   },
   "firestore": {
@@ -430,6 +547,12 @@
       },
       "description": "Private user profile data (name, date of birth, gender) strictly scoped to the owning user."
     },
+    "/users/{uid}/login_history/{logId}": {
+      "schema": {
+        "$ref": "#/entities/LoginHistoryEntry"
+      },
+      "description": "Recent sign-in device history entries strictly readable and writable only by the owning user."
+    },
     "/emails/{emailId}": {
       "schema": {
         "$ref": "#/entities/EmailMessage"
@@ -441,6 +564,12 @@
         "$ref": "#/entities/PasswordResetRequest"
       },
       "description": "Write-only password reset verification requests submitted by unauthenticated users; client read/update/delete strictly denied."
+    },
+    "/typing_indicators/{pairId}": {
+      "schema": {
+        "$ref": "#/entities/TypingIndicator"
+      },
+      "description": "Real-time typing reply status documents keyed by sorted pairId ([uidA, uidB].sort().join('_'))."
     }
   }
 }

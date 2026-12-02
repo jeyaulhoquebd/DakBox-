@@ -72,18 +72,43 @@ import {
   OperationType,
 } from '../utils/firestoreErrors';
 import { DakBoxLogo } from './DakBoxLogo';
+import { DakBoxIdCard } from './DakBoxIdCard';
+import { AvatarPicker } from './AvatarPicker';
+import {
+  CapsLockWarningBadge,
+  useCapsLockMonitor,
+} from './CapsLockWarning';
 import { PasswordRecoveryView } from './PasswordRecoveryView';
 import { PasswordRequirementsChecklist } from './PasswordRequirementsChecklist';
 import { useDakBoxTheme } from '../contexts/ThemeContext';
+import {
+  AVATAR_COLOR_SWATCHES,
+  getDeterministicAvatarColor,
+} from '../utils/avatars';
+import {
+  getSavedAccounts,
+  removeSavedAccount,
+  SavedAccountMetadata,
+  upsertSavedAccount,
+} from '../utils/savedAccounts';
+import {
+  recordInitialSignUpDevice,
+  recordSignInHistoryAndAlert,
+} from '../utils/loginHistory';
+import { UserAvatar } from './UserAvatar';
+import { ShareDakBoxQrCard } from './ShareDakBoxQrCard';
 
 type AuthMode = 'login' | 'register';
-type RegisterStep = 1 | 2 | 3 | 4;
+type RegisterStep = 1 | 2 | 3 | 4 | 5;
 type AddressSelection = 'suggestion0' | 'suggestion1' | 'custom';
 type AvailabilityStatus = 'idle' | 'checking' | 'available' | 'taken' | 'invalid' | 'error';
 
 interface AuthPageProps {
   authNotice?: string | null;
+  initialLoginEmail?: string | null;
+  pendingComposeTo?: string | null;
   onDismissAuthNotice?: () => void;
+  onClearInitialLoginEmail?: () => void;
   onRegistrationStart?: () => void;
   onRegistrationCancel?: () => void;
   onRegistered?: () => void;
@@ -106,6 +131,11 @@ const STEP_META: Record<RegisterStep, { label: string; title: string; subtitle: 
     subtitle: 'Pick a DakBox address or create your own',
   },
   4: {
+    label: 'Avatar',
+    title: 'Customize your avatar',
+    subtitle: 'Optional: pick a color & emoji or upload a profile photo',
+  },
+  5: {
     label: 'Password',
     title: 'Secure your account',
     subtitle: 'Create a strong password and link your Recovery Gmail',
@@ -165,23 +195,38 @@ const FEATURE_HIGHLIGHTS = [
 
 export function AuthPage({
   authNotice,
+  initialLoginEmail,
+  pendingComposeTo,
   onDismissAuthNotice,
+  onClearInitialLoginEmail,
   onRegistrationStart,
   onRegistrationCancel,
   onRegistered,
 }: AuthPageProps) {
   const { isDark, toggleTheme } = useDakBoxTheme();
-  const [authModalOpen, setAuthModalOpen] = useState(Boolean(authNotice));
-  const [mode, setMode] = useState<AuthMode>(authNotice ? 'login' : 'register');
+  const [authModalOpen, setAuthModalOpen] = useState(
+    Boolean(authNotice || initialLoginEmail || pendingComposeTo)
+  );
+  const [mode, setMode] = useState<AuthMode>(
+    authNotice || initialLoginEmail || pendingComposeTo ? 'login' : 'register'
+  );
+
+  // Saved Accounts Switcher state (strictly public display metadata; no passwords stored)
+  const [savedAccounts, setSavedAccounts] = useState<SavedAccountMetadata[]>(
+    () => getSavedAccounts()
+  );
 
   // Login state
-  const [loginUsername, setLoginUsername] = useState('');
+  const [loginUsername, setLoginUsername] = useState(() =>
+    initialLoginEmail ? normalizeUsernameInput(initialLoginEmail) : ''
+  );
   const [loginPassword, setLoginPassword] = useState('');
   const [showLoginPassword, setShowLoginPassword] = useState(false);
   const [recoveryViewOpen, setRecoveryViewOpen] = useState(false);
   const [loginFailedAttempts, setLoginFailedAttempts] = useState(0);
   const [loginLockoutUntil, setLoginLockoutUntil] = useState<number | null>(null);
   const [loginNowMs, setLoginNowMs] = useState<number>(() => Date.now());
+  const loginPasswordInputRef = useRef<HTMLInputElement | null>(null);
 
   // Registration Wizard state
   const [step, setStep] = useState<RegisterStep>(1);
@@ -210,11 +255,25 @@ export function AuthPage({
   );
   const [checkingStep3Next, setCheckingStep3Next] = useState(false);
 
-  // Step 4: Password & Recovery Gmail
+  // Step 4: Avatar (Optional)
+  const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
+  const [avatarColor, setAvatarColor] = useState<string>(
+    AVATAR_COLOR_SWATCHES[0].hex
+  );
+  const [avatarEmoji, setAvatarEmoji] = useState<string | null>(null);
+  const [avatarColorTouched, setAvatarColorTouched] = useState(false);
+  const [avatarUploading, setAvatarUploading] = useState(false);
+
+  // Step 5: Password & Recovery Gmail
   const [regPassword, setRegPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showRegPassword, setShowRegPassword] = useState(false);
   const [recoveryGmail, setRecoveryGmail] = useState('');
+
+  // Caps Lock monitors for Login & Sign-Up password fields
+  const loginCapsMonitor = useCapsLockMonitor();
+  const regCapsMonitor = useCapsLockMonitor();
+  const confirmCapsMonitor = useCapsLockMonitor();
 
   // Verify Your Recovery Gmail Screen state
   const [pendingVerification, setPendingVerification] = useState<{
@@ -245,6 +304,27 @@ export function AuthPage({
     setRecoveryViewOpen(false);
     setErrorMessage(null);
   }, [authNotice]);
+
+  useEffect(() => {
+    if (!initialLoginEmail) return;
+    setLoginUsername(normalizeUsernameInput(initialLoginEmail));
+    setLoginPassword('');
+    setMode('login');
+    setAuthModalOpen(true);
+    setRecoveryViewOpen(false);
+    setErrorMessage(null);
+    onClearInitialLoginEmail?.();
+    const timer = window.setTimeout(() => {
+      loginPasswordInputRef.current?.focus();
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [initialLoginEmail, onClearInitialLoginEmail]);
+
+  useEffect(() => {
+    if (!pendingComposeTo) return;
+    setMode('login');
+    setAuthModalOpen(true);
+  }, [pendingComposeTo]);
 
   // Close auth modal on Escape when not submitting or awaiting email verification
   useEffect(() => {
@@ -320,7 +400,20 @@ export function AuthPage({
     .trim()
     .toLowerCase()}|${birthYear.trim()}`;
 
-  const isPasswordPolicyMet = isStrongPasswordValid(regPassword);
+  const passwordContext = {
+    firstName,
+    lastName,
+    username: selectedUsername,
+  };
+  const isPasswordPolicyMet = isStrongPasswordValid(regPassword, passwordContext);
+
+  useEffect(() => {
+    if (avatarColorTouched) return;
+    const seed = selectedFullEmail || buildFullDisplayName(firstName, lastName);
+    if (seed) {
+      setAvatarColor(getDeterministicAvatarColor(seed));
+    }
+  }, [avatarColorTouched, selectedFullEmail, firstName, lastName]);
 
   const openAuthModal = (nextMode: AuthMode) => {
     setMode(nextMode);
@@ -561,11 +654,20 @@ export function AuthPage({
     }
   };
 
+  const handleStep4Next = () => {
+    if (avatarUploading) return;
+    setErrorMessage(null);
+    setStep(5);
+  };
+
   const handleCreateAccount = async () => {
     setErrorMessage(null);
     setVerificationNotice(null);
 
-    const passwordPolicyError = validateStrongPassword(regPassword);
+    const passwordPolicyError = validateStrongPassword(
+      regPassword,
+      passwordContext
+    );
     if (passwordPolicyError) {
       setErrorMessage(passwordPolicyError);
       return;
@@ -639,11 +741,17 @@ export function AuthPage({
 
       await updateProfile(userCredential.user, {
         displayName: cleanDisplayName,
+        ...(avatarUrl ? { photoURL: avatarUrl } : {}),
       });
 
       const uid = userCredential.user.uid;
       const directoryPath = `user_directory/${fullEmail}`;
       const userProfilePath = `users/${uid}`;
+      const avatarFields = {
+        avatarUrl: avatarUrl || null,
+        avatarColor,
+        avatarEmoji: !avatarUrl && avatarEmoji ? avatarEmoji : null,
+      };
 
       try {
         const batch = writeBatch(db);
@@ -653,6 +761,7 @@ export function AuthPage({
           email: fullEmail,
           displayName: cleanDisplayName,
           authEmail: cleanRecoveryGmail,
+          ...avatarFields,
           createdAt: serverTimestamp(),
         });
         // Private profile strictly readable/writable by users/{uid} owner
@@ -666,6 +775,7 @@ export function AuthPage({
           dob: dobResult.dob,
           gender: gender as GenderOption,
           recoveryGmailVerified: false,
+          ...avatarFields,
           createdAt: serverTimestamp(),
         });
         await batch.commit();
@@ -697,6 +807,16 @@ export function AuthPage({
           'Your account was created, but sending the verification link hit a temporary limit. Click "Resend Verification Link" below.'
         );
       }
+
+      setSavedAccounts(
+        upsertSavedAccount({
+          dakboxEmail: fullEmail,
+          displayName: cleanDisplayName,
+          avatarUrl: avatarFields.avatarUrl,
+          avatarColor: avatarFields.avatarColor,
+          avatarEmoji: avatarFields.avatarEmoji,
+        })
+      );
 
       setPendingVerification({
         dakboxEmail: fullEmail,
@@ -762,6 +882,8 @@ export function AuthPage({
         }
         throw fsErr;
       }
+
+      await recordInitialSignUpDevice(refreshedUser.uid);
 
       setPendingVerification(null);
       onRegistered?.();
@@ -830,6 +952,8 @@ export function AuthPage({
       handleStep2Next();
     } else if (step === 3) {
       void handleStep3Next();
+    } else if (step === 4) {
+      handleStep4Next();
     } else {
       void handleCreateAccount();
     }
@@ -979,6 +1103,28 @@ export function AuthPage({
         } catch {
           // MailboxHome also syncs emailVerified if needed
         }
+      }
+
+      setSavedAccounts(
+        upsertSavedAccount({
+          dakboxEmail,
+          displayName: dirData.displayName || dakboxEmail,
+          avatarUrl: dirData.avatarUrl ?? null,
+          avatarColor: dirData.avatarColor ?? null,
+          avatarEmoji: dirData.avatarEmoji ?? null,
+        })
+      );
+
+      if (signedInUser) {
+        await recordSignInHistoryAndAlert({
+          uid: signedInUser.uid,
+          dakboxEmail,
+          displayName: dirData.displayName || dakboxEmail,
+          emailVerified: signedInUser.emailVerified,
+          isLegacyAccount: (signedInUser.email || '')
+            .toLowerCase()
+            .endsWith(DAKBOX_DOMAIN),
+        });
       }
 
       setLoginFailedAttempts(0);
@@ -1387,7 +1533,16 @@ export function AuthPage({
           />
 
           {/* Modal Card */}
-          <div className="relative z-10 w-full max-w-lg max-h-[92dvh] overflow-y-auto rounded-3xl border border-white/80 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-xl p-5 sm:p-8 shadow-2xl shadow-slate-900/20 dark:shadow-black/50 ring-1 ring-slate-200/90 dark:ring-slate-800 animate-dakbox-modal">
+          <div
+            className={`relative z-10 w-full max-h-[92dvh] overflow-y-auto rounded-3xl border border-white/80 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-xl p-5 sm:p-8 shadow-2xl shadow-slate-900/20 dark:shadow-black/50 ring-1 ring-slate-200/90 dark:ring-slate-800 animate-dakbox-modal transition-[max-width] duration-200 ${
+              mode === 'register' &&
+              !pendingVerification &&
+              !recoveryViewOpen &&
+              (step === 3 || step === 4)
+                ? 'max-w-3xl'
+                : 'max-w-lg'
+            }`}
+          >
             <div className="flex items-center justify-between gap-4 pb-5 border-b border-slate-100 dark:border-slate-800">
               <div className="flex items-center gap-2.5">
                 <DakBoxLogo size="sm" />
@@ -1463,6 +1618,13 @@ export function AuthPage({
                   <p>2. Click the Firebase email verification link.</p>
                   <p>3. Come back here and click the Continue button below.</p>
                 </div>
+
+                <ShareDakBoxQrCard
+                  dakboxEmail={pendingVerification.dakboxEmail}
+                  displayName={buildFullDisplayName(firstName, lastName)}
+                  compact
+                  subtitle="Your new DakBox QR is ready! Share it so others can message you directly."
+                />
 
                 <div className="space-y-2.5">
                   <button
@@ -1575,20 +1737,20 @@ export function AuthPage({
                 <div className="mt-6 space-y-2.5" aria-label="Registration progress">
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-semibold text-blue-700 dark:text-blue-400 tabular-nums">
-                      Step {step} of 4
+                      Step {step} of 5
                     </span>
                     <span className="text-slate-500 dark:text-slate-400">
                       {STEP_META[step].label}
                     </span>
                   </div>
                   <div
-                    className="grid grid-cols-4 gap-2"
+                    className="grid grid-cols-5 gap-2"
                     role="progressbar"
                     aria-valuemin={1}
-                    aria-valuemax={4}
+                    aria-valuemax={5}
                     aria-valuenow={step}
                   >
-                    {([1, 2, 3, 4] as RegisterStep[]).map((stepNum) => {
+                    {([1, 2, 3, 4, 5] as RegisterStep[]).map((stepNum) => {
                       const isDone = stepNum < step;
                       const isCurrent = stepNum === step;
                       return (
@@ -1838,52 +2000,78 @@ export function AuthPage({
                     </div>
                   )}
 
-                  {/* STEP 3: Choose your DakBox address */}
+                  {/* STEP 3: Choose your DakBox address + Live DakBox ID Card Preview */}
                   {step === 3 && (
-                    <div className="space-y-4">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                          Available suggestions for{' '}
-                          <span className="text-slate-800 dark:text-slate-200">
-                            {buildFullDisplayName(firstName, lastName)}
-                          </span>
-                        </span>
-                        <button
-                          type="button"
-                          disabled={suggestionsLoading}
-                          onClick={() => void loadAddressSuggestions(true)}
-                          className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-300 disabled:opacity-50 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 rounded"
-                        >
-                          <RefreshCw
-                            className={`h-3.5 w-3.5 ${
-                              suggestionsLoading ? 'animate-spin' : ''
-                            }`}
-                          />
-                          <span>Refresh</span>
-                        </button>
-                      </div>
+                    <div className="space-y-5">
+                      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                        <div className="lg:col-span-7 space-y-4">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                              Available suggestions for{' '}
+                              <span className="text-slate-800 dark:text-slate-200">
+                                {buildFullDisplayName(firstName, lastName)}
+                              </span>
+                            </span>
+                            <button
+                              type="button"
+                              disabled={suggestionsLoading}
+                              onClick={() => void loadAddressSuggestions(true)}
+                              className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-300 disabled:opacity-50 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 rounded"
+                            >
+                              <RefreshCw
+                                className={`h-3.5 w-3.5 ${
+                                  suggestionsLoading ? 'animate-spin' : ''
+                                }`}
+                              />
+                              <span>Refresh</span>
+                            </button>
+                          </div>
 
-                      {suggestionsLoading ? (
-                        <div className="flex items-center gap-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/60 px-4 py-5 text-sm text-slate-600 dark:text-slate-300">
-                          <Loader2 className="h-4 w-4 animate-spin text-blue-600 dark:text-blue-400 shrink-0" />
-                          <span>Finding available @dakbox.com addresses...</span>
-                        </div>
-                      ) : (
-                        <div
-                          role="radiogroup"
-                          aria-label="DakBox email address options"
-                          className="space-y-2.5"
-                        >
-                          {suggestions.map((suggestion, idx) => {
-                            const choiceKey: AddressSelection =
-                              idx === 0 ? 'suggestion0' : 'suggestion1';
-                            const isSelected = addressChoice === choiceKey;
-                            const emailOption = buildDakBoxEmail(suggestion);
-                            return (
+                          {suggestionsLoading ? (
+                            <div className="flex items-center gap-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/60 px-4 py-5 text-sm text-slate-600 dark:text-slate-300">
+                              <Loader2 className="h-4 w-4 animate-spin text-blue-600 dark:text-blue-400 shrink-0" />
+                              <span>Finding available @dakbox.com addresses...</span>
+                            </div>
+                          ) : (
+                            <div
+                              role="radiogroup"
+                              aria-label="DakBox email address options"
+                              className="space-y-2.5"
+                            >
+                              {suggestions.map((suggestion, idx) => {
+                                const choiceKey: AddressSelection =
+                                  idx === 0 ? 'suggestion0' : 'suggestion1';
+                                const isSelected = addressChoice === choiceKey;
+                                const emailOption = buildDakBoxEmail(suggestion);
+                                return (
+                                  <label
+                                    key={emailOption}
+                                    className={`flex cursor-pointer items-center gap-3 rounded-xl border px-4 py-3 text-sm transition-colors min-h-[48px] ${
+                                      isSelected
+                                        ? 'border-blue-600 bg-blue-50/50 dark:bg-blue-950/40 text-slate-900 dark:text-slate-100'
+                                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-600 hover:bg-slate-50/60 dark:hover:bg-slate-800/60'
+                                    }`}
+                                  >
+                                    <input
+                                      type="radio"
+                                      name="dakbox-address-choice"
+                                      checked={isSelected}
+                                      onChange={() => {
+                                        setAddressChoice(choiceKey);
+                                        if (errorMessage) setErrorMessage(null);
+                                      }}
+                                      className="h-4 w-4 accent-blue-600 shrink-0"
+                                    />
+                                    <span className="font-mono text-sm font-medium truncate">
+                                      {emailOption}
+                                    </span>
+                                  </label>
+                                );
+                              })}
+
                               <label
-                                key={emailOption}
                                 className={`flex cursor-pointer items-center gap-3 rounded-xl border px-4 py-3 text-sm transition-colors min-h-[48px] ${
-                                  isSelected
+                                  addressChoice === 'custom'
                                     ? 'border-blue-600 bg-blue-50/50 dark:bg-blue-950/40 text-slate-900 dark:text-slate-100'
                                     : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-600 hover:bg-slate-50/60 dark:hover:bg-slate-800/60'
                                 }`}
@@ -1891,109 +2079,101 @@ export function AuthPage({
                                 <input
                                   type="radio"
                                   name="dakbox-address-choice"
-                                  checked={isSelected}
+                                  checked={addressChoice === 'custom'}
                                   onChange={() => {
-                                    setAddressChoice(choiceKey);
+                                    setAddressChoice('custom');
                                     if (errorMessage) setErrorMessage(null);
                                   }}
                                   className="h-4 w-4 accent-blue-600 shrink-0"
                                 />
-                                <span className="font-mono text-sm font-medium truncate">
-                                  {emailOption}
+                                <span className="font-medium">
+                                  Create your own DakBox address
                                 </span>
                               </label>
-                            );
-                          })}
+                            </div>
+                          )}
 
-                          <label
-                            className={`flex cursor-pointer items-center gap-3 rounded-xl border px-4 py-3 text-sm transition-colors min-h-[48px] ${
-                              addressChoice === 'custom'
-                                ? 'border-blue-600 bg-blue-50/50 dark:bg-blue-950/40 text-slate-900 dark:text-slate-100'
-                                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-600 hover:bg-slate-50/60 dark:hover:bg-slate-800/60'
-                            }`}
-                          >
-                            <input
-                              type="radio"
-                              name="dakbox-address-choice"
-                              checked={addressChoice === 'custom'}
-                              onChange={() => {
-                                setAddressChoice('custom');
-                                if (errorMessage) setErrorMessage(null);
-                              }}
-                              className="h-4 w-4 accent-blue-600 shrink-0"
-                            />
-                            <span className="font-medium">
-                              Create your own DakBox address
-                            </span>
-                          </label>
-                        </div>
-                      )}
-
-                      {suggestionsError && (
-                        <p className="text-xs text-amber-700 dark:text-amber-300">{suggestionsError}</p>
-                      )}
-
-                      {addressChoice === 'custom' && (
-                        <div className="pt-1 space-y-2">
-                          <label
-                            htmlFor="dakbox-custom-username"
-                            className="block text-sm font-medium text-slate-700 dark:text-slate-300"
-                          >
-                            Create a DakBox address
-                          </label>
-                          <div className="flex items-stretch rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 transition-colors focus-within:border-blue-600 focus-within:ring-2 focus-within:ring-blue-600/15 overflow-hidden">
-                            <input
-                              id="dakbox-custom-username"
-                              name="customUsername"
-                              type="text"
-                              autoComplete="username"
-                              autoCapitalize="none"
-                              autoCorrect="off"
-                              spellCheck={false}
-                              value={customUsername}
-                              onChange={(e) => {
-                                setCustomUsername(e.target.value);
-                                if (errorMessage) setErrorMessage(null);
-                              }}
-                              placeholder="rahim.uddin"
-                              aria-describedby="dakbox-custom-domain"
-                              className="min-w-0 flex-1 min-h-[44px] bg-transparent px-4 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none"
-                            />
-                            <span
-                              id="dakbox-custom-domain"
-                              className="flex items-center border-l border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 font-mono text-sm font-medium text-slate-600 dark:text-slate-300 select-none whitespace-nowrap shrink-0"
-                            >
-                              {DAKBOX_DOMAIN}
-                            </span>
-                          </div>
-
-                          {customAvailability === 'checking' && (
-                            <p className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
-                              <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600 dark:text-blue-400 shrink-0" />
-                              <span>{customAvailabilityMsg}</span>
+                          {suggestionsError && (
+                            <p className="text-xs text-amber-700 dark:text-amber-300">
+                              {suggestionsError}
                             </p>
                           )}
-                          {customAvailability === 'available' && (
-                            <p className="flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                              <span className="truncate">{customAvailabilityMsg}</span>
-                            </p>
-                          )}
-                          {(customAvailability === 'taken' ||
-                            customAvailability === 'invalid' ||
-                            customAvailability === 'error') && (
-                            <p className="flex items-center gap-1.5 text-xs font-medium text-red-700 dark:text-red-300">
-                              <AlertCircle className="h-3.5 w-3.5 text-red-600 dark:text-red-400 shrink-0" />
-                              <span>{customAvailabilityMsg}</span>
-                            </p>
-                          )}
-                          {customAvailability === 'idle' && (
-                            <p className="text-xs text-slate-500 dark:text-slate-400">
-                              You can use lowercase letters, numbers, dots, underscores, and hyphens.
-                            </p>
+
+                          {addressChoice === 'custom' && (
+                            <div className="pt-1 space-y-2">
+                              <label
+                                htmlFor="dakbox-custom-username"
+                                className="block text-sm font-medium text-slate-700 dark:text-slate-300"
+                              >
+                                Create a DakBox address
+                              </label>
+                              <div className="flex items-stretch rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 transition-colors focus-within:border-blue-600 focus-within:ring-2 focus-within:ring-blue-600/15 overflow-hidden">
+                                <input
+                                  id="dakbox-custom-username"
+                                  name="customUsername"
+                                  type="text"
+                                  autoComplete="username"
+                                  autoCapitalize="none"
+                                  autoCorrect="off"
+                                  spellCheck={false}
+                                  value={customUsername}
+                                  onChange={(e) => {
+                                    setCustomUsername(e.target.value);
+                                    if (errorMessage) setErrorMessage(null);
+                                  }}
+                                  placeholder="rahim.uddin"
+                                  aria-describedby="dakbox-custom-domain"
+                                  className="min-w-0 flex-1 min-h-[44px] bg-transparent px-4 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none"
+                                />
+                                <span
+                                  id="dakbox-custom-domain"
+                                  className="flex items-center border-l border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 font-mono text-sm font-medium text-slate-600 dark:text-slate-300 select-none whitespace-nowrap shrink-0"
+                                >
+                                  {DAKBOX_DOMAIN}
+                                </span>
+                              </div>
+
+                              {customAvailability === 'checking' && (
+                                <p className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600 dark:text-blue-400 shrink-0" />
+                                  <span>{customAvailabilityMsg}</span>
+                                </p>
+                              )}
+                              {customAvailability === 'available' && (
+                                <p className="flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+                                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                                  <span className="truncate">{customAvailabilityMsg}</span>
+                                </p>
+                              )}
+                              {(customAvailability === 'taken' ||
+                                customAvailability === 'invalid' ||
+                                customAvailability === 'error') && (
+                                <p className="flex items-center gap-1.5 text-xs font-medium text-red-700 dark:text-red-300">
+                                  <AlertCircle className="h-3.5 w-3.5 text-red-600 dark:text-red-400 shrink-0" />
+                                  <span>{customAvailabilityMsg}</span>
+                                </p>
+                              )}
+                              {customAvailability === 'idle' && (
+                                <p className="text-xs text-slate-500 dark:text-slate-400">
+                                  You can use lowercase letters, numbers, dots, underscores, and hyphens.
+                                </p>
+                              )}
+                            </div>
                           )}
                         </div>
-                      )}
+
+                        <div className="lg:col-span-5">
+                          <DakBoxIdCard
+                            firstName={firstName}
+                            lastName={lastName}
+                            username={selectedUsername}
+                            fullEmail={selectedFullEmail}
+                            avatarUrl={avatarUrl}
+                            avatarColor={avatarColor}
+                            avatarEmoji={avatarEmoji}
+                          />
+                        </div>
+                      </div>
 
                       <div className="pt-2 flex items-center justify-between gap-3">
                         <button
@@ -2029,8 +2209,83 @@ export function AuthPage({
                     </div>
                   )}
 
-                  {/* STEP 4: Create a strong password */}
+                  {/* STEP 4: Optional Avatar Picker + Live DakBox ID Card */}
                   {step === 4 && (
+                    <div className="space-y-5">
+                      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                        <div className="lg:col-span-7">
+                          <AvatarPicker
+                            avatarUrl={avatarUrl}
+                            avatarColor={avatarColor}
+                            avatarEmoji={avatarEmoji}
+                            onUploadingChange={setAvatarUploading}
+                            onChange={(next) => {
+                              if (next.avatarColor !== avatarColor) {
+                                setAvatarColorTouched(true);
+                              }
+                              setAvatarUrl(next.avatarUrl);
+                              setAvatarColor(next.avatarColor);
+                              setAvatarEmoji(next.avatarEmoji);
+                            }}
+                          />
+                        </div>
+                        <div className="lg:col-span-5">
+                          <DakBoxIdCard
+                            firstName={firstName}
+                            lastName={lastName}
+                            username={selectedUsername}
+                            fullEmail={selectedFullEmail}
+                            avatarUrl={avatarUrl}
+                            avatarColor={avatarColor}
+                            avatarEmoji={avatarEmoji}
+                            caption="Updated Avatar Preview"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="pt-2 flex flex-wrap items-center justify-between gap-3">
+                        <button
+                          type="button"
+                          disabled={avatarUploading}
+                          onClick={() => {
+                            setErrorMessage(null);
+                            setStep(3);
+                          }}
+                          className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-50 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+                        >
+                          <ArrowLeft className="h-4 w-4" />
+                          <span>Back</span>
+                        </button>
+
+                        <div className="flex items-center gap-2.5 ml-auto">
+                          <button
+                            type="button"
+                            disabled={avatarUploading}
+                            onClick={() => {
+                              setAvatarUrl(null);
+                              setAvatarEmoji(null);
+                              setErrorMessage(null);
+                              setStep(5);
+                            }}
+                            className="min-h-[44px] inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2.5 text-sm font-medium text-slate-600 dark:text-slate-300 transition-colors hover:bg-slate-50 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white disabled:opacity-50 whitespace-nowrap"
+                          >
+                            Skip for now
+                          </button>
+                          <button
+                            type="submit"
+                            disabled={avatarUploading}
+                            className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-6 py-2.5 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+                          >
+                            <span>Next</span>
+                            <ArrowRight className="h-4 w-4" />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* STEP 5: Create a strong password */}
+                  {step === 5 && (
                     <div className="space-y-4">
                       <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/60 px-3.5 py-2.5 text-xs">
                         <span className="text-slate-500 dark:text-slate-400 shrink-0">
@@ -2062,10 +2317,14 @@ export function AuthPage({
                               setRegPassword(e.target.value);
                               if (errorMessage) setErrorMessage(null);
                             }}
+                            onKeyDown={regCapsMonitor.capsLockHandlers.onKeyDown}
+                            onKeyUp={regCapsMonitor.capsLockHandlers.onKeyUp}
+                            onBlur={regCapsMonitor.capsLockHandlers.onBlur}
                             placeholder="8+ chars, upper, lower & number"
                             className="block w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-10 pr-4 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
                           />
                         </div>
+                        <CapsLockWarningBadge visible={regCapsMonitor.capsLockOn} />
                       </div>
 
                       <div>
@@ -2089,14 +2348,21 @@ export function AuthPage({
                               setConfirmPassword(e.target.value);
                               if (errorMessage) setErrorMessage(null);
                             }}
+                            onKeyDown={confirmCapsMonitor.capsLockHandlers.onKeyDown}
+                            onKeyUp={confirmCapsMonitor.capsLockHandlers.onKeyUp}
+                            onBlur={confirmCapsMonitor.capsLockHandlers.onBlur}
                             placeholder="Re-enter your password"
                             className="block w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-10 pr-4 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
                           />
                         </div>
+                        <CapsLockWarningBadge
+                          visible={confirmCapsMonitor.capsLockOn}
+                        />
                       </div>
 
                       <PasswordRequirementsChecklist
                         password={regPassword}
+                        passwordContext={passwordContext}
                         showStrengthBar
                       />
 
@@ -2148,7 +2414,7 @@ export function AuthPage({
                           disabled={submitting}
                           onClick={() => {
                             setErrorMessage(null);
-                            setStep(3);
+                            setStep(4);
                           }}
                           className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-50 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
                         >
@@ -2234,6 +2500,98 @@ export function AuthPage({
                   </div>
                 )}
 
+                {pendingComposeTo && !isLoginLockedOut && (
+                  <div
+                    role="status"
+                    className="mt-5 flex items-start gap-2.5 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50/90 dark:bg-blue-950/50 p-3.5 text-sm text-blue-900 dark:text-blue-200"
+                  >
+                    <Mail className="mt-0.5 h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
+                    <span className="leading-relaxed">
+                      Sign in to open a pre-filled message to{' '}
+                      <span className="font-mono font-semibold">
+                        {pendingComposeTo}
+                      </span>
+                      .
+                    </span>
+                  </div>
+                )}
+
+                {savedAccounts.length > 0 && (
+                  <div className="mt-5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                        Saved accounts on this device
+                      </span>
+                      <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                        No passwords stored
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 max-h-48 overflow-y-auto pr-0.5">
+                      {savedAccounts.map((acc) => {
+                        const isSelected =
+                          loginPreviewEmail === acc.dakboxEmail;
+                        return (
+                          <div
+                            key={acc.dakboxEmail}
+                            className={`group flex items-center gap-2 rounded-xl border transition-colors ${
+                              isSelected
+                                ? 'border-blue-500 bg-blue-50/70 dark:bg-blue-950/45 dark:border-blue-500/70'
+                                : 'border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/50 hover:border-slate-300 dark:hover:border-slate-600 hover:bg-white dark:hover:bg-slate-800'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              disabled={submitting || isLoginLockedOut}
+                              onClick={() => {
+                                setLoginUsername(
+                                  normalizeUsernameInput(acc.dakboxEmail)
+                                );
+                                setErrorMessage(null);
+                                window.requestAnimationFrame(() => {
+                                  loginPasswordInputRef.current?.focus();
+                                });
+                              }}
+                              className="flex min-w-0 flex-1 items-center gap-3 px-3 py-2.5 text-left disabled:opacity-60"
+                            >
+                              <UserAvatar
+                                displayName={acc.displayName}
+                                email={acc.dakboxEmail}
+                                avatarUrl={acc.avatarUrl}
+                                avatarColor={acc.avatarColor}
+                                avatarEmoji={acc.avatarEmoji}
+                                size="sm"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <p className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                  {acc.displayName}
+                                </p>
+                                <p className="font-mono text-xs text-slate-500 dark:text-slate-400 truncate">
+                                  {acc.dakboxEmail}
+                                </p>
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={submitting}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSavedAccounts(
+                                  removeSavedAccount(acc.dakboxEmail)
+                                );
+                              }}
+                              aria-label={`Remove ${acc.dakboxEmail} from saved accounts`}
+                              title="Remove account from this device"
+                              className="mr-2 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 dark:text-slate-500 transition-colors hover:bg-slate-200/80 dark:hover:bg-slate-700 hover:text-slate-800 dark:hover:text-slate-100 disabled:opacity-50"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 {errorMessage && !isLoginLockedOut && (
                   <div
                     role="alert"
@@ -2308,6 +2666,7 @@ export function AuthPage({
                     <div className="relative mt-1.5">
                       <Lock className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
                       <input
+                        ref={loginPasswordInputRef}
                         id="dakbox-password"
                         name="password"
                         type={showLoginPassword ? 'text' : 'password'}
@@ -2320,6 +2679,9 @@ export function AuthPage({
                           setLoginPassword(e.target.value);
                           if (errorMessage) setErrorMessage(null);
                         }}
+                        onKeyDown={loginCapsMonitor.capsLockHandlers.onKeyDown}
+                        onKeyUp={loginCapsMonitor.capsLockHandlers.onKeyUp}
+                        onBlur={loginCapsMonitor.capsLockHandlers.onBlur}
                         placeholder="Enter your password"
                         className="block w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-10 pr-11 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50 dark:disabled:bg-slate-900"
                       />
@@ -2338,6 +2700,7 @@ export function AuthPage({
                         )}
                       </button>
                     </div>
+                    <CapsLockWarningBadge visible={loginCapsMonitor.capsLockOn} />
                     <div className="mt-2 flex justify-end">
                       <button
                         type="button"

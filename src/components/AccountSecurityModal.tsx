@@ -27,9 +27,12 @@ import {
   Loader2,
   Lock,
   Mail,
+  Monitor,
   RefreshCw,
   Send,
   ShieldCheck,
+  Smartphone,
+  Tablet,
   User,
   X,
 } from 'lucide-react';
@@ -54,6 +57,29 @@ import {
   isPermissionError,
   OperationType,
 } from '../utils/firestoreErrors';
+import {
+  AVATAR_COLOR_SWATCHES,
+  getDeterministicAvatarColor,
+  isValidHexColor,
+} from '../utils/avatars';
+import { AvatarPicker } from './AvatarPicker';
+import { DakBoxIdCard } from './DakBoxIdCard';
+import {
+  CapsLockWarningBadge,
+  useCapsLockMonitor,
+} from './CapsLockWarning';
+import {
+  fetchRecentLoginHistory,
+  getExistingDeviceId,
+  LoginHistoryRecord,
+} from '../utils/loginHistory';
+import { ShareDakBoxQrCard } from './ShareDakBoxQrCard';
+
+export interface AvatarUpdatePayload {
+  avatarUrl: string | null;
+  avatarColor: string;
+  avatarEmoji: string | null;
+}
 
 interface AccountSecurityModalProps {
   isOpen: boolean;
@@ -61,8 +87,14 @@ interface AccountSecurityModalProps {
   emailAddress: string;
   effectiveDisplayName: string;
   userProfile: UserProfile | null;
+  directoryAvatar?: {
+    avatarUrl?: string | null;
+    avatarColor?: string | null;
+    avatarEmoji?: string | null;
+  } | null;
   userProfileLoading: boolean;
   onDisplayNameUpdated?: (newDisplayName: string) => void;
+  onAvatarUpdated?: (avatar: AvatarUpdatePayload) => void;
   onClose: () => void;
   onNotify: (message: string) => void;
   onFatalError: (error: Error) => void;
@@ -76,8 +108,10 @@ export function AccountSecurityModal({
   emailAddress,
   effectiveDisplayName,
   userProfile,
+  directoryAvatar,
   userProfileLoading,
   onDisplayNameUpdated,
+  onAvatarUpdated,
   onClose,
   onNotify,
   onFatalError,
@@ -87,6 +121,20 @@ export function AccountSecurityModal({
   const [savingName, setSavingName] = useState(false);
   const [nameError, setNameError] = useState<string | null>(null);
   const [nameSavedSuccess, setNameSavedSuccess] = useState(false);
+
+  // Profile Avatar state
+  const [avatarUrlInput, setAvatarUrlInput] = useState<string | null>(null);
+  const [avatarColorInput, setAvatarColorInput] = useState<string>(
+    AVATAR_COLOR_SWATCHES[0].hex
+  );
+  const [avatarEmojiInput, setAvatarEmojiInput] = useState<string | null>(null);
+  const [avatarUploading, setAvatarUploading] = useState(false);
+  const [savingAvatar, setSavingAvatar] = useState(false);
+  const [avatarError, setAvatarError] = useState<string | null>(null);
+  const [avatarSavedSuccess, setAvatarSavedSuccess] = useState(false);
+
+  const gmailCapsMonitor = useCapsLockMonitor();
+  const vaultPasswordCapsMonitor = useCapsLockMonitor();
 
   // Recovery Gmail (native Firebase Email Link) state
   const [recoveryGmailInput, setRecoveryGmailInput] = useState('');
@@ -135,6 +183,14 @@ export function AccountSecurityModal({
 
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
+  // Recent Login History state
+  const [loginHistory, setLoginHistory] = useState<LoginHistoryRecord[]>([]);
+  const [loginHistoryLoading, setLoginHistoryLoading] = useState(false);
+  const [loginHistoryError, setLoginHistoryError] = useState<string | null>(
+    null
+  );
+  const currentDeviceId = getExistingDeviceId();
+
   const isLegacyAuthUser = Boolean(
     firebaseUser.email &&
       firebaseUser.email.toLowerCase().endsWith(DAKBOX_DOMAIN)
@@ -145,11 +201,32 @@ export function AccountSecurityModal({
       ? firebaseUser.email.toLowerCase()
       : '');
 
+  const savedAvatarUrl =
+    userProfile?.avatarUrl ??
+    directoryAvatar?.avatarUrl ??
+    firebaseUser.photoURL ??
+    null;
+  const rawSavedColor =
+    userProfile?.avatarColor ?? directoryAvatar?.avatarColor ?? null;
+  const savedAvatarColor = isValidHexColor(rawSavedColor)
+    ? rawSavedColor
+    : getDeterministicAvatarColor(
+        emailAddress || effectiveDisplayName || 'dakbox'
+      );
+  const savedAvatarEmoji =
+    userProfile?.avatarEmoji ?? directoryAvatar?.avatarEmoji ?? null;
+
   useEffect(() => {
     if (!isOpen) return;
     setDisplayNameInput(effectiveDisplayName);
     setNameError(null);
     setNameSavedSuccess(false);
+
+    setAvatarUrlInput(savedAvatarUrl || null);
+    setAvatarColorInput(savedAvatarColor);
+    setAvatarEmojiInput(savedAvatarEmoji || null);
+    setAvatarError(null);
+    setAvatarSavedSuccess(false);
 
     setRecoveryGmailInput(initialRecoveryGmail);
     setGmailPasswordInput('');
@@ -183,10 +260,37 @@ export function AccountSecurityModal({
   }, [
     isOpen,
     effectiveDisplayName,
+    savedAvatarUrl,
+    savedAvatarColor,
+    savedAvatarEmoji,
     initialRecoveryGmail,
     userProfile?.recoveryGmail,
     userProfile?.recoveryGmailVerified,
   ]);
+
+  const loadLoginHistory = async () => {
+    if (!firebaseUser?.uid) return;
+    setLoginHistoryLoading(true);
+    setLoginHistoryError(null);
+    try {
+      const records = await fetchRecentLoginHistory(firebaseUser.uid);
+      setLoginHistory(records);
+    } catch (error) {
+      if (isPermissionError(error)) {
+        onFatalError(error as Error);
+        return;
+      }
+      setLoginHistoryError('Could not load recent login history.');
+    } finally {
+      setLoginHistoryLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!isOpen || !firebaseUser?.uid) return;
+    void loadLoginHistory();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, firebaseUser.uid]);
 
   useEffect(() => {
     if (!isOpen || (!gmailResendUntil && !currentPinLockoutUntil)) {
@@ -208,6 +312,8 @@ export function AccountSecurityModal({
 
   const isBusy =
     savingName ||
+    savingAvatar ||
+    avatarUploading ||
     sendingGmailLink ||
     checkingGmailStatus ||
     generatingKey ||
@@ -355,6 +461,113 @@ export function AccountSecurityModal({
       setNameError('Could not update your display name. Please try again.');
     } finally {
       setSavingName(false);
+    }
+  };
+
+  const hasAvatarChanges =
+    (avatarUrlInput || null) !== (savedAvatarUrl || null) ||
+    avatarColorInput.toLowerCase() !== savedAvatarColor.toLowerCase() ||
+    (avatarEmojiInput || null) !== (savedAvatarEmoji || null);
+
+  const handleSaveAvatar = async () => {
+    if (isBusy || !emailAddress) return;
+    setAvatarError(null);
+    setAvatarSavedSuccess(false);
+    setSavingAvatar(true);
+
+    const nextAvatarUrl = avatarUrlInput ? avatarUrlInput.trim() : null;
+    const nextAvatarColor = isValidHexColor(avatarColorInput)
+      ? avatarColorInput
+      : savedAvatarColor;
+    const nextAvatarEmoji =
+      !nextAvatarUrl && avatarEmojiInput ? avatarEmojiInput.trim() : null;
+
+    const dirRef = doc(db, 'user_directory', emailAddress);
+    const userRef = doc(db, 'users', firebaseUser.uid);
+
+    try {
+      await updateProfile(firebaseUser, {
+        photoURL: nextAvatarUrl ?? '',
+      });
+
+      const [dirSnap, userSnap] = await Promise.all([
+        getDoc(dirRef),
+        getDoc(userRef),
+      ]);
+
+      const batch = writeBatch(db);
+      const avatarPayload = {
+        avatarUrl: nextAvatarUrl,
+        avatarColor: nextAvatarColor,
+        avatarEmoji: nextAvatarEmoji,
+      };
+
+      if (dirSnap.exists()) {
+        batch.update(dirRef, avatarPayload);
+      } else {
+        const externalAuthEmail =
+          !isLegacyAuthUser && firebaseUser.email
+            ? firebaseUser.email.toLowerCase()
+            : undefined;
+        batch.set(dirRef, {
+          uid: firebaseUser.uid,
+          email: emailAddress,
+          displayName: (effectiveDisplayName || emailAddress)
+            .trim()
+            .slice(0, DISPLAY_NAME_MAX_LENGTH),
+          ...(externalAuthEmail ? { authEmail: externalAuthEmail } : {}),
+          ...avatarPayload,
+          createdAt: serverTimestamp(),
+        });
+      }
+
+      if (userSnap.exists()) {
+        batch.update(userRef, {
+          ...avatarPayload,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(userRef, {
+          uid: firebaseUser.uid,
+          dakboxEmail: emailAddress,
+          displayName: (effectiveDisplayName || emailAddress)
+            .trim()
+            .slice(0, DISPLAY_NAME_MAX_LENGTH),
+          ...(savedGmail
+            ? {
+                recoveryGmail: savedGmail,
+                recoveryGmailVerified: isSavedGmailVerified,
+              }
+            : {}),
+          ...avatarPayload,
+          createdAt: serverTimestamp(),
+        });
+      }
+
+      await batch.commit();
+      setAvatarSavedSuccess(true);
+      onAvatarUpdated?.({
+        avatarUrl: nextAvatarUrl,
+        avatarColor: nextAvatarColor,
+        avatarEmoji: nextAvatarEmoji,
+      });
+      onNotify('Profile avatar updated across DakBox.');
+    } catch (error) {
+      if (isPermissionError(error)) {
+        try {
+          handleFirestoreError(
+            error,
+            OperationType.WRITE,
+            `users/${firebaseUser.uid}, user_directory/${emailAddress}`
+          );
+        } catch (wrapped) {
+          onFatalError(wrapped as Error);
+          return;
+        }
+      }
+      setAvatarError('Could not save your avatar right now. Please try again.');
+    } finally {
+      setSavingAvatar(false);
     }
   };
 
@@ -871,7 +1084,7 @@ export function AccountSecurityModal({
                 id="account-security-modal-title"
                 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100 truncate"
               >
-                Security Center
+                Profile &amp; Security Center
               </h2>
               <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 truncate">
                 {effectiveDisplayName} · {emailAddress}
@@ -1047,7 +1260,7 @@ export function AccountSecurityModal({
                       className="block w-full min-h-[42px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-10 pr-4 py-2 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-600 dark:focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50 dark:disabled:bg-slate-900"
                     />
                   </div>
-                  <button
+                    <button
                     type="submit"
                     disabled={
                       isBusy ||
@@ -1069,6 +1282,95 @@ export function AccountSecurityModal({
                     )}
                   </button>
                 </form>
+              </section>
+
+              <div className="border-t border-slate-200/80 dark:border-slate-800" />
+
+              {/* Profile Avatar & DakBox ID Preview Section */}
+              <section className="space-y-4">
+                <div>
+                  <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Profile Avatar &amp; DakBox ID
+                  </h3>
+                  <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                    Pick a color &amp; emoji or upload a photo. Your avatar appears in Inbox rows, headers, and hover cards.
+                  </p>
+                </div>
+
+                {avatarError && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2.5 rounded-xl border border-red-200 dark:border-red-800/80 bg-red-50 dark:bg-red-950/50 px-3.5 py-2.5 text-xs text-red-800 dark:text-red-200"
+                  >
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
+                    <span>{avatarError}</span>
+                  </div>
+                )}
+
+                {avatarSavedSuccess && !avatarError && (
+                  <div
+                    role="status"
+                    className="flex items-center gap-2 rounded-xl border border-emerald-200 dark:border-emerald-800/80 bg-emerald-50 dark:bg-emerald-950/50 px-3.5 py-2.5 text-xs font-medium text-emerald-800 dark:text-emerald-200"
+                  >
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    <span>Profile avatar synced to your directory and profile.</span>
+                  </div>
+                )}
+
+                <DakBoxIdCard
+                  displayName={displayNameInput.trim() || effectiveDisplayName}
+                  fullEmail={emailAddress}
+                  avatarUrl={avatarUrlInput}
+                  avatarColor={avatarColorInput}
+                  avatarEmoji={avatarEmojiInput}
+                  caption="Live Profile & Outgoing Preview"
+                />
+
+                <AvatarPicker
+                  avatarUrl={avatarUrlInput}
+                  avatarColor={avatarColorInput}
+                  avatarEmoji={avatarEmojiInput}
+                  disabled={savingAvatar}
+                  onUploadingChange={setAvatarUploading}
+                  onChange={(next) => {
+                    setAvatarUrlInput(next.avatarUrl);
+                    setAvatarColorInput(next.avatarColor);
+                    setAvatarEmojiInput(next.avatarEmoji);
+                    if (avatarError) setAvatarError(null);
+                    if (avatarSavedSuccess) setAvatarSavedSuccess(false);
+                  }}
+                />
+
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    disabled={isBusy || !hasAvatarChanges}
+                    onClick={() => void handleSaveAvatar()}
+                    className="min-h-[40px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2 text-xs sm:text-sm font-semibold text-white shadow-xs transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-55 whitespace-nowrap"
+                  >
+                    {savingAvatar ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span>Saving Avatar...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Check className="h-3.5 w-3.5" />
+                        <span>Save Avatar</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </section>
+
+              <div className="border-t border-slate-200/80 dark:border-slate-800" />
+
+              {/* Share My DakBox QR Section */}
+              <section className="space-y-3">
+                <ShareDakBoxQrCard
+                  dakboxEmail={userProfile?.dakboxEmail || emailAddress}
+                  displayName={effectiveDisplayName}
+                />
               </section>
 
               <div className="border-t border-slate-200/80 dark:border-slate-800" />
@@ -1215,10 +1517,16 @@ export function AccountSecurityModal({
                             setGmailPasswordInput(e.target.value);
                             if (gmailError) setGmailError(null);
                           }}
+                          onKeyDown={gmailCapsMonitor.capsLockHandlers.onKeyDown}
+                          onKeyUp={gmailCapsMonitor.capsLockHandlers.onKeyUp}
+                          onBlur={gmailCapsMonitor.capsLockHandlers.onBlur}
                           placeholder="Enter current password"
                           className="block w-full min-h-[42px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-10 pr-4 py-2 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
                         />
                       </div>
+                      <CapsLockWarningBadge
+                        visible={gmailCapsMonitor.capsLockOn}
+                      />
                     </div>
                   )}
 
@@ -1603,10 +1911,25 @@ export function AccountSecurityModal({
                                     setVaultPasswordInput(e.target.value);
                                     if (vaultResetError) setVaultResetError(null);
                                   }}
+                                  onKeyDown={
+                                    vaultPasswordCapsMonitor.capsLockHandlers
+                                      .onKeyDown
+                                  }
+                                  onKeyUp={
+                                    vaultPasswordCapsMonitor.capsLockHandlers
+                                      .onKeyUp
+                                  }
+                                  onBlur={
+                                    vaultPasswordCapsMonitor.capsLockHandlers
+                                      .onBlur
+                                  }
                                   placeholder="Enter your account password"
                                   className="block w-full min-h-[42px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pl-10 pr-4 py-2 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:opacity-60"
                                 />
                               </div>
+                              <CapsLockWarningBadge
+                                visible={vaultPasswordCapsMonitor.capsLockOn}
+                              />
                             </div>
                             <div className="flex justify-end">
                               <button
@@ -1711,6 +2034,115 @@ export function AccountSecurityModal({
                       </form>
                     )}
                   </div>
+                )}
+              </section>
+
+              <div className="border-t border-slate-200/80 dark:border-slate-800" />
+
+              {/* Recent Login History Section */}
+              <section className="space-y-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Recent Login History
+                    </h3>
+                    <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                      Latest 10 sign-in sessions recorded for your DakBox account. Unrecognized devices trigger an Inbox security alert.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={loginHistoryLoading}
+                    onClick={() => void loadLoginHistory()}
+                    aria-label="Refresh login history"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 transition-colors hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50 shrink-0"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${
+                        loginHistoryLoading ? 'animate-spin' : ''
+                      }`}
+                    />
+                    <span>Refresh</span>
+                  </button>
+                </div>
+
+                {loginHistoryError && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2 rounded-xl border border-red-200 dark:border-red-800/80 bg-red-50 dark:bg-red-950/50 px-3.5 py-2.5 text-xs text-red-800 dark:text-red-200"
+                  >
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
+                    <span>{loginHistoryError}</span>
+                  </div>
+                )}
+
+                {loginHistoryLoading && loginHistory.length === 0 ? (
+                  <div className="flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 px-3.5 py-3 text-xs text-slate-600 dark:text-slate-300">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600 dark:text-blue-400" />
+                    <span>Loading login history...</span>
+                  </div>
+                ) : loginHistory.length === 0 ? (
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 px-3.5 py-3 text-xs text-slate-500 dark:text-slate-400">
+                    No sign-in sessions recorded yet. Future logins on this or new devices will appear here.
+                  </div>
+                ) : (
+                  <ul className="divide-y divide-slate-200/80 dark:divide-slate-800 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/50 overflow-hidden">
+                    {loginHistory.map((entry) => {
+                      const lowerLabel = entry.deviceLabel.toLowerCase();
+                      const isTablet = lowerLabel.includes('ipad');
+                      const isPhone =
+                        lowerLabel.includes('iphone') ||
+                        lowerLabel.includes('android');
+                      const isThisDevice = Boolean(
+                        currentDeviceId && entry.deviceId === currentDeviceId
+                      );
+
+                      return (
+                        <li
+                          key={entry.id}
+                          className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300">
+                              {isTablet ? (
+                                <Tablet className="h-4 w-4" />
+                              ) : isPhone ? (
+                                <Smartphone className="h-4 w-4" />
+                              ) : (
+                                <Monitor className="h-4 w-4" />
+                              )}
+                            </div>
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                  {entry.deviceLabel}
+                                </span>
+                                {isThisDevice && (
+                                  <span className="inline-flex items-center rounded-md border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/60 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
+                                    This device
+                                  </span>
+                                )}
+                              </div>
+                              <p className="mt-0.5 font-mono text-[11px] text-slate-400 dark:text-slate-500 truncate">
+                                ID: {entry.deviceId.slice(0, 16)}
+                              </p>
+                            </div>
+                          </div>
+
+                          <time className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">
+                            {entry.loggedInAt
+                              ? entry.loggedInAt.toLocaleString(undefined, {
+                                  month: 'short',
+                                  day: 'numeric',
+                                  hour: 'numeric',
+                                  minute: '2-digit',
+                                })
+                              : 'Just now'}
+                          </time>
+                        </li>
+                      );
+                    })}
+                  </ul>
                 )}
               </section>
             </>

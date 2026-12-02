@@ -42,7 +42,7 @@ service cloud.firestore {
     }
 
     function isReservedSystemEmail(email) {
-      return email == 'verify@dakbox.com';
+      return email == 'verify@dakbox.com' || email == 'security@dakbox.com';
     }
 
     function isValidCloudinaryUrl(url) {
@@ -115,6 +115,107 @@ service cloud.firestore {
         && payload.salt.size() <= 48;
     }
 
+    function isValidVoiceNote(voiceNote) {
+      return voiceNote is map
+        && voiceNote.keys().hasAll(['url', 'durationSeconds'])
+        && voiceNote.keys().hasOnly(['url', 'durationSeconds'])
+        && isValidCloudinaryUrl(voiceNote.url)
+        && voiceNote.durationSeconds is int
+        && voiceNote.durationSeconds >= 1
+        && voiceNote.durationSeconds <= 60;
+    }
+
+    function isValidSnapshotVoiceNote(voiceNote) {
+      return voiceNote is map
+        && voiceNote.keys().hasAll(['url'])
+        && voiceNote.keys().hasOnly(['url'])
+        && isValidCloudinaryUrl(voiceNote.url);
+    }
+
+    function isValidAvailabilityStatus(status) {
+      return status is string
+        && status in ['available', 'busy', 'sleeping', 'vacation'];
+    }
+
+    function isValidAvatarUrl(url) {
+      return url == null || isValidCloudinaryUrl(url);
+    }
+
+    function isValidAvatarColor(color) {
+      return color == null
+        || (color is string
+          && color.size() == 7
+          && color.matches('^#[0-9a-fA-F]{6}$'));
+    }
+
+    function isValidAvatarEmoji(emoji) {
+      return emoji == null
+        || (emoji is string && emoji.size() <= 32);
+    }
+
+    function isValidLoginHistoryEntry(data) {
+      return data.keys().hasAll(['deviceLabel', 'deviceId', 'loggedInAt'])
+        && data.keys().hasOnly(['deviceLabel', 'deviceId', 'loggedInAt'])
+        && data.deviceLabel is string
+        && data.deviceLabel.size() >= 1
+        && data.deviceLabel.size() <= 120
+        && isValidId(data.deviceId)
+        && data.loggedInAt is timestamp
+        && data.loggedInAt == request.time;
+    }
+
+    function isSelfSecurityAlertCreate(data) {
+      return ('type' in data)
+        && data.type == 'system_verify'
+        && ('senderEmail' in data)
+        && data.senderEmail == 'security@dakbox.com'
+        && data.ownerUid == request.auth.uid
+        && data.senderUid == request.auth.uid
+        && ('recipientUid' in data)
+        && data.recipientUid == request.auth.uid
+        && ('folder' in data)
+        && data.folder == 'inbox';
+    }
+
+    function isValidTypingIndicator(data, pairId) {
+      return data.keys().hasAll([
+          'typingUid',
+          'typingName',
+          'participants',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'typingUid',
+          'typingName',
+          'emailSubject',
+          'participants',
+          'updatedAt'
+        ])
+        && data.typingUid is string
+        && data.typingUid.size() <= 128
+        && (data.typingUid == '' || data.typingUid == request.auth.uid)
+        && data.typingName is string
+        && data.typingName.size() <= 80
+        && (!('emailSubject' in data) || (data.emailSubject is string && data.emailSubject.size() <= 200))
+        && data.participants is list
+        && data.participants.size() == 2
+        && data.participants[0] is string
+        && data.participants[0].size() >= 1
+        && data.participants[0].size() <= 128
+        && data.participants[1] is string
+        && data.participants[1].size() >= 1
+        && data.participants[1].size() <= 128
+        && data.participants[0] != data.participants[1]
+        && request.auth.uid in data.participants
+        && pairId == (
+          data.participants[0] <= data.participants[1]
+            ? data.participants[0] + '_' + data.participants[1]
+            : data.participants[1] + '_' + data.participants[0]
+        )
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
     function isValidUserDirectoryEntry(data, emailId) {
       return data.keys().hasAll(['uid', 'email', 'displayName'])
         && data.keys().hasOnly([
@@ -124,6 +225,10 @@ service cloud.firestore {
           'authEmail',
           'pendingAuthEmail',
           'isAlias',
+          'availabilityStatus',
+          'avatarUrl',
+          'avatarColor',
+          'avatarEmoji',
           'createdAt'
         ])
         && data.uid is string
@@ -139,6 +244,10 @@ service cloud.firestore {
         && (!('authEmail' in data) || isValidStandardEmail(data.authEmail))
         && (!('pendingAuthEmail' in data) || isValidStandardEmail(data.pendingAuthEmail))
         && (!('isAlias' in data) || data.isAlias is bool)
+        && (!('availabilityStatus' in data) || isValidAvailabilityStatus(data.availabilityStatus))
+        && (!('avatarUrl' in data) || isValidAvatarUrl(data.avatarUrl))
+        && (!('avatarColor' in data) || isValidAvatarColor(data.avatarColor))
+        && (!('avatarEmoji' in data) || isValidAvatarEmoji(data.avatarEmoji))
         && (!('createdAt' in data) || data.createdAt is timestamp);
     }
 
@@ -165,7 +274,11 @@ service cloud.firestore {
           'recoveryGmail',
           'recoveryGmailVerified',
           'recoveryGmailVerifiedAt',
-          'recoveryKeyHash'
+          'recoveryKeyHash',
+          'availabilityStatus',
+          'avatarUrl',
+          'avatarColor',
+          'avatarEmoji'
         ])
         && data.uid is string
         && data.uid.size() >= 1
@@ -188,6 +301,10 @@ service cloud.firestore {
         && (!('recoveryGmailVerified' in data) || data.recoveryGmailVerified is bool)
         && (!('recoveryGmailVerifiedAt' in data) || data.recoveryGmailVerifiedAt is timestamp)
         && (!('recoveryKeyHash' in data) || (data.recoveryKeyHash is string && data.recoveryKeyHash.size() == 64 && data.recoveryKeyHash.matches('^[a-f0-9]{64}$')))
+        && (!('availabilityStatus' in data) || isValidAvailabilityStatus(data.availabilityStatus))
+        && (!('avatarUrl' in data) || isValidAvatarUrl(data.avatarUrl))
+        && (!('avatarColor' in data) || isValidAvatarColor(data.avatarColor))
+        && (!('avatarEmoji' in data) || isValidAvatarEmoji(data.avatarEmoji))
         && (!('createdAt' in data) || data.createdAt is timestamp)
         && (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
@@ -222,6 +339,7 @@ service cloud.firestore {
           'proofHash',
           'originalSnapshot',
           'attachments',
+          'voiceNote',
           'editHistory',
           'destructDurationSeconds',
           'expiresAt',
@@ -268,7 +386,7 @@ service cloud.firestore {
         && (!('originalSnapshot' in data) || (
           data.originalSnapshot is map
           && data.originalSnapshot.keys().hasAll(['subject', 'body', 'sentAt'])
-          && data.originalSnapshot.keys().hasOnly(['subject', 'body', 'sentAt', 'attachments', 'encryptedPayload'])
+          && data.originalSnapshot.keys().hasOnly(['subject', 'body', 'sentAt', 'attachments', 'encryptedPayload', 'voiceNote'])
           && data.originalSnapshot.subject is string
           && data.originalSnapshot.subject.size() <= 200
           && data.originalSnapshot.body is string
@@ -277,6 +395,7 @@ service cloud.firestore {
           && data.originalSnapshot.sentAt is int
           && data.originalSnapshot.sentAt > 0
           && (!('encryptedPayload' in data.originalSnapshot) || isValidEncryptedPayload(data.originalSnapshot.encryptedPayload))
+          && (!('voiceNote' in data.originalSnapshot) || isValidSnapshotVoiceNote(data.originalSnapshot.voiceNote))
           && (!('attachments' in data.originalSnapshot) || (
             data.originalSnapshot.attachments is list
             && data.originalSnapshot.attachments.size() <= 3
@@ -292,6 +411,7 @@ service cloud.firestore {
           && (data.attachments.size() < 2 || isValidEmailAttachment(data.attachments[1]))
           && (data.attachments.size() < 3 || isValidEmailAttachment(data.attachments[2]))
         ))
+        && (!('voiceNote' in data) || isValidVoiceNote(data.voiceNote))
         && (!('editHistory' in data) || (
           data.editHistory is list
           && data.editHistory.size() <= 50
@@ -375,7 +495,7 @@ service cloud.firestore {
         && isValidUserDirectoryEntry(incoming(), email)
         && (!('createdAt' in incoming()) || incoming().createdAt == request.time);
 
-      // Allow owner to update displayName, authEmail, or pendingAuthEmail; uid, email, isAlias, and createdAt are immutable
+      // Allow owner to update displayName, authEmail, pendingAuthEmail, or availabilityStatus; uid, email, isAlias, and createdAt are immutable
       allow update: if isSignedIn()
         && isValidDakBoxEmail(email)
         && resource != null
@@ -385,7 +505,15 @@ service cloud.firestore {
         && incoming().email == existing().email
         && (!('createdAt' in existing()) || ('createdAt' in incoming() && incoming().createdAt == existing().createdAt))
         && (!('isAlias' in existing()) || ('isAlias' in incoming() && incoming().isAlias == existing().isAlias))
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'authEmail', 'pendingAuthEmail']);
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'authEmail',
+          'pendingAuthEmail',
+          'availabilityStatus',
+          'avatarUrl',
+          'avatarColor',
+          'avatarEmoji'
+        ]);
 
       // Allow owner to delete their directory/alias entry
       allow delete: if isSignedIn()
@@ -434,10 +562,38 @@ service cloud.firestore {
           'recoveryGmailVerified',
           'recoveryGmailVerifiedAt',
           'recoveryKeyHash',
+          'availabilityStatus',
+          'avatarUrl',
+          'avatarColor',
+          'avatarEmoji',
           'updatedAt'
         ]);
 
       allow delete: if isSignedIn() && isValidId(uid) && request.auth.uid == uid;
+
+      match /login_history/{logId} {
+        allow get: if isSignedIn()
+          && isValidId(uid)
+          && isValidId(logId)
+          && request.auth.uid == uid;
+
+        allow list: if isSignedIn()
+          && isValidId(uid)
+          && request.auth.uid == uid;
+
+        allow create: if isSignedIn()
+          && isValidId(uid)
+          && isValidId(logId)
+          && request.auth.uid == uid
+          && isValidLoginHistoryEntry(incoming());
+
+        allow update: if false;
+
+        allow delete: if isSignedIn()
+          && isValidId(uid)
+          && isValidId(logId)
+          && request.auth.uid == uid;
+      }
     }
 
     match /emails/{emailId} {
@@ -459,11 +615,12 @@ service cloud.firestore {
         && ('originalSnapshot' in incoming())
         && ('editHistory' in incoming())
         && incoming().editHistory.size() == 0
-        && (!('type' in incoming()) || incoming().type == 'user_mail')
+        && (!('type' in incoming()) || incoming().type == 'user_mail' || isSelfSecurityAlertCreate(incoming()))
         && (!('expiresAt' in incoming()))
         && (!('previousFolder' in incoming()) || incoming().previousFolder == null)
         && (!('createdAt' in incoming()) || incoming().createdAt == request.time)
         && (!('senderEmail' in incoming())
+          || isSelfSecurityAlertCreate(incoming())
           || (
             !isReservedSystemEmail(incoming().senderEmail)
             && (
@@ -491,6 +648,7 @@ service cloud.firestore {
           'originalSnapshot',
           'proofHash',
           'attachments',
+          'voiceNote',
           'senderUid',
           'recipientUid',
           'senderEmail',
@@ -589,6 +747,34 @@ service cloud.firestore {
     match /password_reset_requests/{requestId} {
       allow create: if isValidId(requestId) && isValidPasswordResetRequest(incoming()) && incoming().requestedAt == request.time;
       allow read, update, delete: if false;
+    }
+
+    match /typing_indicators/{pairId} {
+      allow get: if isSignedIn()
+        && isValidId(pairId)
+        && (
+          resource == null
+            ? (pairId.split('_').size() == 2 && request.auth.uid in pairId.split('_'))
+            : request.auth.uid in existing().participants
+        );
+
+      allow list: if false;
+
+      allow create: if isSignedIn()
+        && isValidId(pairId)
+        && isValidTypingIndicator(incoming(), pairId);
+
+      allow update: if isSignedIn()
+        && isValidId(pairId)
+        && resource != null
+        && request.auth.uid in existing().participants
+        && isValidTypingIndicator(incoming(), pairId)
+        && incoming().participants == existing().participants;
+
+      allow delete: if isSignedIn()
+        && isValidId(pairId)
+        && resource != null
+        && request.auth.uid in existing().participants;
     }
   }
 }
