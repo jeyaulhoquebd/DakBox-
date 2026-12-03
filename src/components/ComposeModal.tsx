@@ -59,6 +59,8 @@ import {
   CapsLockWarningBadge,
   useCapsLockMonitor,
 } from './CapsLockWarning';
+import { MarkdownToolbar } from './MarkdownToolbar';
+import { applyMarkdownFormat, MarkdownFormatAction } from '../utils/markdown';
 
 export interface SentEmailPayload {
   sentId: string;
@@ -521,6 +523,43 @@ export function ComposeModal({
       if (target) {
         target.focus();
         target.setSelectionRange(nextCursor, nextCursor);
+      }
+    });
+  };
+
+  const handleApplyMarkdown = (action: MarkdownFormatAction) => {
+    const el = textareaRef.current;
+    const rawStart = el ? el.selectionStart : selectionRef.current.start;
+    const rawEnd = el ? el.selectionEnd : selectionRef.current.end;
+
+    const result = applyMarkdownFormat({
+      value: body,
+      selectionStart: rawStart ?? body.length,
+      selectionEnd: rawEnd ?? rawStart ?? body.length,
+      action,
+      maxLength: BODY_MAX_LENGTH,
+    });
+
+    if (result.truncated) {
+      setError(`Message body cannot exceed ${BODY_MAX_LENGTH.toLocaleString()} characters.`);
+      return;
+    }
+
+    selectionRef.current = {
+      start: result.nextSelectionStart,
+      end: result.nextSelectionEnd,
+    };
+    setBody(result.nextValue);
+    if (error) setError(null);
+
+    requestAnimationFrame(() => {
+      const target = textareaRef.current;
+      if (target) {
+        target.focus();
+        target.setSelectionRange(
+          result.nextSelectionStart,
+          result.nextSelectionEnd
+        );
       }
     });
   };
@@ -1213,25 +1252,31 @@ export function ComposeModal({
                 </span>
               </div>
 
-              <textarea
-                ref={textareaRef}
-                id="compose-body"
-                rows={8}
-                maxLength={BODY_MAX_LENGTH}
-                disabled={sending}
-                value={body}
-                onChange={(e) => {
-                  setBody(e.target.value);
-                  syncCursorPosition();
-                  if (error) setError(null);
-                }}
-                onClick={syncCursorPosition}
-                onKeyUp={syncCursorPosition}
-                onSelect={syncCursorPosition}
-                onBlur={syncCursorPosition}
-                placeholder="Write your message here... Use the emoji or attach buttons below."
-                className="mt-1.5 block w-full resize-y min-h-[180px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-3 text-sm leading-relaxed text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50 dark:disabled:bg-slate-900"
-              />
+              <div className="mt-1.5">
+                <MarkdownToolbar
+                  disabled={sending}
+                  onFormat={handleApplyMarkdown}
+                />
+                <textarea
+                  ref={textareaRef}
+                  id="compose-body"
+                  rows={8}
+                  maxLength={BODY_MAX_LENGTH}
+                  disabled={sending}
+                  value={body}
+                  onChange={(e) => {
+                    setBody(e.target.value);
+                    syncCursorPosition();
+                    if (error) setError(null);
+                  }}
+                  onClick={syncCursorPosition}
+                  onKeyUp={syncCursorPosition}
+                  onSelect={syncCursorPosition}
+                  onBlur={syncCursorPosition}
+                  placeholder="Write your message here... Supports **bold**, *italic*, `code`, - lists, and > quotes."
+                  className="block w-full resize-y min-h-[180px] rounded-b-xl rounded-t-none border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-3 text-sm leading-relaxed text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50 dark:disabled:bg-slate-900"
+                />
+              </div>
             </div>
 
             <AttachmentChipsList

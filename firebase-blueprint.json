@@ -203,6 +203,22 @@
           "minLength": 0,
           "maxLength": 32
         },
+        "appLockPinHash": {
+          "type": "string",
+          "description": "Optional SHA-256 hex digest of the user's 4-digit App Screen Lock PIN (or null when disabled).",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "appLockTimeoutMinutes": {
+          "type": "integer",
+          "description": "Idle auto-lock timer in minutes (0 = Off, 2, 5, or 15).",
+          "enum": [0, 2, 5, 15]
+        },
+        "hasCompletedTour": {
+          "type": "boolean",
+          "description": "Whether the user has completed or skipped the first-time interactive DakBox welcome tour."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -211,7 +227,7 @@
         "updatedAt": {
           "type": "string",
           "format": "date-time",
-          "description": "Server timestamp when the profile, aliases, availability status, or Vault PIN was last updated."
+          "description": "Server timestamp when the profile, aliases, availability status, Vault PIN, App Screen Lock, or welcome tour state was last updated."
         }
       },
       "required": [
@@ -532,6 +548,76 @@
         }
       },
       "required": ["deviceLabel", "deviceId", "loggedInAt"]
+    },
+    "ContactEntry": {
+      "title": "ContactEntry",
+      "description": "Saved DakBox contact entry stored under users/{uid}/contacts/{contactId}, where contactId is the deterministic 64-char SHA-256 hex digest of the contact email.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user who owns this saved contact.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Saved contact's @dakbox.com email address.",
+          "minLength": 12,
+          "maxLength": 128,
+          "pattern": "^[a-z0-9._-]+@dakbox\\.com$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Saved contact's display name.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "avatarUrl": {
+          "type": "string",
+          "format": "uri",
+          "description": "Optional Cloudinary URL of the contact's profile photo.",
+          "minLength": 30,
+          "maxLength": 1000,
+          "pattern": "^https://res\\.cloudinary\\.com/c30gd0wd/.+$"
+        },
+        "avatarColor": {
+          "type": "string",
+          "description": "Optional hex background color for the contact's avatar badge.",
+          "minLength": 7,
+          "maxLength": 7,
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "avatarEmoji": {
+          "type": "string",
+          "description": "Optional custom emoji displayed on the contact's avatar badge.",
+          "minLength": 0,
+          "maxLength": 32
+        },
+        "availabilityStatus": {
+          "type": "string",
+          "description": "Last known availability status for the contact.",
+          "enum": ["available", "busy", "sleeping", "vacation"]
+        },
+        "note": {
+          "type": "string",
+          "description": "Optional short note about the contact.",
+          "minLength": 0,
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the contact was saved."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the contact was last updated."
+        }
+      },
+      "required": ["ownerUid", "email", "displayName", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -552,6 +638,12 @@
         "$ref": "#/entities/LoginHistoryEntry"
       },
       "description": "Recent sign-in device history entries strictly readable and writable only by the owning user."
+    },
+    "/users/{uid}/contacts/{contactId}": {
+      "schema": {
+        "$ref": "#/entities/ContactEntry"
+      },
+      "description": "Saved DakBox address book contacts strictly readable and writable only by the owning user."
     },
     "/emails/{emailId}": {
       "schema": {

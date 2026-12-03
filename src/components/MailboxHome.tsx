@@ -59,6 +59,7 @@ import {
   Paperclip,
   Pencil,
   Plus,
+  Printer,
   RefreshCw,
   Reply,
   RotateCcw,
@@ -72,7 +73,9 @@ import {
   Sun,
   Trash2,
   Undo2,
+  Users,
   X,
+  Zap,
 } from 'lucide-react';
 import { auth, db } from '../firebase.js';
 import {
@@ -107,11 +110,13 @@ import {
   isReservedDakBoxEmail,
   isVerifiedSystemMail,
   mapFirebaseAuthError,
+  normalizeAppLockTimeout,
   normalizeAvailabilityStatus,
   normalizeRecoveryGmail,
   normalizeUsernameInput,
   RECOVERY_GMAIL_MAX_LENGTH,
   resolveUserDakBoxEmail,
+  SYSTEM_TEAM_EMAIL,
   SYSTEM_VERIFY_EMAIL,
   UserDirectoryEntry,
   UserProfile,
@@ -130,6 +135,7 @@ import {
   SentEmailPayload,
 } from './ComposeModal';
 import { AccountSecurityModal } from './AccountSecurityModal';
+import { ScreenLockOverlay } from './ScreenLockOverlay';
 import { DakBoxLogo } from './DakBoxLogo';
 import { useDakBoxTheme } from '../contexts/ThemeContext';
 import {
@@ -169,7 +175,26 @@ import {
   VoiceNoteTriggerButton,
 } from './VoiceNoteControls';
 import { UserAvatar } from './UserAvatar';
-import { UserHoverCard } from './UserHoverCard';
+import { HoverSaveContactPayload, UserHoverCard } from './UserHoverCard';
+import { ContactsModal } from './ContactsModal';
+import { CommandPaletteModal } from './CommandPaletteModal';
+import { EmptyStateIllustration } from './EmptyStateIllustration';
+import { MarkdownToolbar } from './MarkdownToolbar';
+import { PrintableProofModal } from './PrintableProofModal';
+import { SafeMarkdownRenderer } from './SafeMarkdownRenderer';
+import { SwipeableEmailRow } from './SwipeableEmailRow';
+import { WelcomeTourModal } from './WelcomeTourModal';
+import {
+  applyMarkdownFormat,
+  MarkdownFormatAction,
+  stripMarkdownForPreview,
+} from '../utils/markdown';
+import {
+  ContactEntry,
+  mapContactDoc,
+  removeDakBoxContact,
+  saveDakBoxContact,
+} from '../utils/contacts';
 import {
   CapsLockWarningBadge,
   useCapsLockMonitor,
@@ -507,6 +532,11 @@ export function MailboxHome({
   const [emptyingTrash, setEmptyingTrash] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [undoTrashToast, setUndoTrashToast] = useState<{
+    email: DakBoxEmail;
+    message: string;
+    key: number;
+  } | null>(null);
   const [fatalError, setFatalError] = useState<Error | null>(null);
   const desktopSearchInputRef = useRef<HTMLInputElement | null>(null);
   const mobileSearchInputRef = useRef<HTMLInputElement | null>(null);
@@ -543,9 +573,14 @@ export function MailboxHome({
   const [gateNowMs, setGateNowMs] = useState<number>(() => Date.now());
   const gateInitializedRef = useRef(false);
 
-  // Top-right user menu & Account & Security modal state
+  // Top-right user menu, Account & Security modal, Contacts, Command Palette, and App Screen Lock state
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [securityModalOpen, setSecurityModalOpen] = useState(false);
+  const [contacts, setContacts] = useState<ContactEntry[]>([]);
+  const [contactsLoading, setContactsLoading] = useState(true);
+  const [contactsModalOpen, setContactsModalOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [isScreenLocked, setIsScreenLocked] = useState(false);
   const [savedAccounts, setSavedAccounts] = useState<SavedAccountMetadata[]>(
     () => getSavedAccounts()
   );
@@ -653,6 +688,17 @@ export function MailboxHome({
   const [antiCaptureRevealed, setAntiCaptureRevealed] = useState(false);
   const [antiCaptureWatermarkTime, setAntiCaptureWatermarkTime] =
     useState<string>(() => new Date().toLocaleString());
+
+  // Print / Save Proof PDF modal state
+  const [printProofPayload, setPrintProofPayload] = useState<{
+    email: DakBoxEmail;
+    decryptedBody: string | null;
+  } | null>(null);
+
+  // First-time Welcome Tour & Auto Welcome Email state
+  const [welcomeTourOpen, setWelcomeTourOpen] = useState(false);
+  const [welcomeTourSaving, setWelcomeTourSaving] = useState(false);
+  const welcomeInitAttemptedUidRef = useRef<string | null>(null);
 
   useEffect(() => {
     setHasComposeDraft(hasStoredComposeDraft(firebaseUser.uid));
@@ -774,6 +820,14 @@ export function MailboxHome({
     }, 4500);
     return () => window.clearTimeout(timer);
   }, [toastMessage]);
+
+  useEffect(() => {
+    if (!undoTrashToast) return;
+    const timer = window.setTimeout(() => {
+      setUndoTrashToast(null);
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [undoTrashToast]);
 
   useEffect(() => {
     if (!vaultLockoutUntil) return;
@@ -963,6 +1017,7 @@ export function MailboxHome({
     setAuthEmailVerifiedSynced(false);
     setGateLegacyLinkSentTo(null);
     setGatePasswordInput('');
+    setIsScreenLocked(false);
 
     if (!firebaseUser?.uid) {
       setUserProfile(null);
@@ -1000,6 +1055,15 @@ export function MailboxHome({
             availabilityStatus: normalizeAvailabilityStatus(
               data.availabilityStatus
             ),
+            appLockPinHash:
+              typeof data.appLockPinHash === 'string' &&
+              /^[a-f0-9]{64}$/.test(data.appLockPinHash)
+                ? data.appLockPinHash
+                : null,
+            appLockTimeoutMinutes: normalizeAppLockTimeout(
+              data.appLockTimeoutMinutes
+            ),
+            hasCompletedTour: data.hasCompletedTour === true,
           });
         } else {
           setUserProfile(null);
@@ -1090,6 +1154,52 @@ export function MailboxHome({
   const isRecoveryGmailVerified = Boolean(
     !isLegacyDakboxAuthUser && isAuthEmailVerified
   );
+
+  useEffect(() => {
+    if (!firebaseUser?.uid || !isRecoveryGmailVerified) {
+      setContacts([]);
+      setContactsLoading(false);
+      return;
+    }
+
+    setContactsLoading(true);
+    const contactsPath = `users/${firebaseUser.uid}/contacts`;
+    const contactsQuery = query(
+      collection(db, 'users', firebaseUser.uid, 'contacts'),
+      where('ownerUid', '==', firebaseUser.uid)
+    );
+
+    const unsubscribe = onSnapshot(
+      contactsQuery,
+      (snapshot) => {
+        const mapped = snapshot.docs
+          .map((docSnap) =>
+            mapContactDoc(docSnap.id, docSnap.data() as Record<string, unknown>)
+          )
+          .sort((a, b) =>
+            (a.displayName || a.email).localeCompare(
+              b.displayName || b.email,
+              undefined,
+              { sensitivity: 'base' }
+            )
+          );
+        setContacts(mapped);
+        setContactsLoading(false);
+      },
+      (error) => {
+        setContactsLoading(false);
+        if (isPermissionError(error)) {
+          try {
+            handleFirestoreError(error, OperationType.LIST, contactsPath);
+          } catch (wrapped) {
+            setFatalError(wrapped as Error);
+          }
+        }
+      }
+    );
+
+    return () => unsubscribe();
+  }, [firebaseUser?.uid, isRecoveryGmailVerified]);
 
   useEffect(() => {
     if (!firebaseUser?.uid || !isRecoveryGmailVerified) {
@@ -1431,6 +1541,134 @@ export function MailboxHome({
     currentAvailabilityStatus
   );
 
+  // First-time user onboarding: auto-insert Welcome email & open 3-step Welcome Tour
+  useEffect(() => {
+    if (
+      userProfileLoading ||
+      emailsLoading ||
+      !isRecoveryGmailVerified ||
+      isScreenLocked ||
+      !userProfile ||
+      userProfile.hasCompletedTour === true ||
+      !emailAddress ||
+      !emailAddress.endsWith(DAKBOX_DOMAIN)
+    ) {
+      return;
+    }
+
+    if (welcomeInitAttemptedUidRef.current === firebaseUser.uid) return;
+    welcomeInitAttemptedUidRef.current = firebaseUser.uid;
+
+    setWelcomeTourOpen(true);
+
+    const ensureWelcomeEmail = async () => {
+      const welcomeDocId = `welcome_${firebaseUser.uid}`;
+      const welcomeRef = doc(db, 'emails', welcomeDocId);
+      try {
+        const existingSnap = await getDoc(welcomeRef);
+        if (existingSnap.exists()) return;
+
+        const welcomeSubject = 'Welcome to DakBox! 🎉';
+        const recipientNameClean = (effectiveDisplayName || emailAddress)
+          .trim()
+          .slice(0, 80);
+        const welcomeBody = [
+          `**Welcome to DakBox, ${recipientNameClean}!**`,
+          '',
+          `Your private \`${emailAddress}\` mailbox is active and protected end-to-end inside our closed-loop DakBox network.`,
+          '',
+          'Here are a few DakBox powers to try right away:',
+          '- **Anti-Denial Edit Lock & Digital Proof IDs** — Every email carries an immutable `DAK-PROOF-...` signature and edit audit trail. Open any email and click **Print / Save PDF** to export an official proof record.',
+          '- **Password-Locked & Hold-to-Read Emails** — Lock sensitive emails with AES-256-GCM encryption or turn on **Anti-Capture Spotlight** for blurred hold-to-reveal reading.',
+          '- **Voice Notes, Burner Aliases & Secret Vault** — Send 60-second voice notes, manage disposable `@dakbox.com` aliases, and move private threads into your 4-digit PIN **Secret Vault**.',
+          '',
+          '> Tip: Press **Ctrl+K / Cmd+K** anytime to open the Superfast Command Palette!',
+        ].join('\n');
+
+        const sentAtMs = Date.now();
+        const proof = await generateEmailProof({
+          senderEmail: SYSTEM_TEAM_EMAIL,
+          recipientEmail: emailAddress,
+          subject: welcomeSubject,
+          body: welcomeBody,
+          sentAt: sentAtMs,
+        });
+
+        await setDoc(welcomeRef, {
+          ownerUid: firebaseUser.uid,
+          senderUid: firebaseUser.uid,
+          senderEmail: SYSTEM_TEAM_EMAIL,
+          senderName: 'DakBox Team',
+          recipientUid: firebaseUser.uid,
+          recipientEmail: emailAddress,
+          recipientName: recipientNameClean || 'DakBox User',
+          subject: welcomeSubject,
+          body: welcomeBody,
+          folder: 'inbox',
+          isRead: false,
+          isStarred: false,
+          type: 'user_mail',
+          vibe: 'celebration',
+          proofHash: proof.proofHash,
+          originalSnapshot: proof.originalSnapshot,
+          editHistory: [],
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (error) {
+        if (isPermissionError(error)) {
+          try {
+            handleFirestoreError(
+              error,
+              OperationType.CREATE,
+              `emails/${welcomeDocId}`
+            );
+          } catch (wrapped) {
+            setFatalError(wrapped as Error);
+          }
+        }
+      }
+    };
+
+    void ensureWelcomeEmail();
+  }, [
+    userProfileLoading,
+    emailsLoading,
+    isRecoveryGmailVerified,
+    isScreenLocked,
+    userProfile,
+    emailAddress,
+    effectiveDisplayName,
+    firebaseUser.uid,
+  ]);
+
+  const handleFinishWelcomeTour = async () => {
+    if (welcomeTourSaving) return;
+    setWelcomeTourSaving(true);
+    setWelcomeTourOpen(false);
+    setUserProfile((prev) =>
+      prev ? { ...prev, hasCompletedTour: true } : prev
+    );
+
+    const userDocPath = `users/${firebaseUser.uid}`;
+    try {
+      await updateDoc(doc(db, 'users', firebaseUser.uid), {
+        hasCompletedTour: true,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      if (isPermissionError(error)) {
+        try {
+          handleFirestoreError(error, OperationType.UPDATE, userDocPath);
+        } catch (wrapped) {
+          setFatalError(wrapped as Error);
+        }
+      }
+    } finally {
+      setWelcomeTourSaving(false);
+    }
+  };
+
   const resolveDirectoryEntryForEmail = (
     rawEmail: string | null | undefined
   ): UserDirectoryEntry | null => {
@@ -1448,6 +1686,80 @@ export function MailboxHome({
       };
     }
     return directoryCache[clean] ?? null;
+  };
+
+  const savedContactEmailSet = useMemo(
+    () =>
+      new Set(contacts.map((contact) => contact.email.trim().toLowerCase())),
+    [contacts]
+  );
+
+  const handleDirectoryFetched = useCallback(
+    (fetchedEmail: string, entry: UserDirectoryEntry | null) => {
+      const clean = fetchedEmail.trim().toLowerCase();
+      if (!clean) return;
+      fetchedDirectoryEmailsRef.current.add(clean);
+      setDirectoryCache((prev) => {
+        if (prev[clean] === entry) return prev;
+        return {
+          ...prev,
+          [clean]: entry,
+        };
+      });
+    },
+    []
+  );
+
+  const handleSaveContactFromHover = async (
+    payload: HoverSaveContactPayload
+  ) => {
+    try {
+      const saved = await saveDakBoxContact({
+        ownerUid: firebaseUser.uid,
+        email: payload.email,
+        directoryEntry: payload.directoryEntry,
+        displayName: payload.displayName,
+      });
+      setToastMessage(`Saved ${saved.displayName} to Contacts`);
+    } catch (err) {
+      if (isPermissionError(err)) {
+        setFatalError(err as Error);
+        return;
+      }
+      setToastMessage(
+        err instanceof Error ? err.message : 'Unable to save contact.'
+      );
+    }
+  };
+
+  const handleAddContact = async (emailInput: string, note?: string) => {
+    try {
+      const saved = await saveDakBoxContact({
+        ownerUid: firebaseUser.uid,
+        email: emailInput,
+        note,
+      });
+      setToastMessage(`Saved ${saved.displayName} to Contacts`);
+    } catch (err) {
+      if (isPermissionError(err)) {
+        setFatalError(err as Error);
+      }
+      throw err;
+    }
+  };
+
+  const handleDeleteContact = async (contact: ContactEntry) => {
+    try {
+      await removeDakBoxContact(firebaseUser.uid, contact.id);
+      setToastMessage(
+        `Removed ${contact.displayName || contact.email} from Contacts`
+      );
+    } catch (err) {
+      if (isPermissionError(err)) {
+        setFatalError(err as Error);
+      }
+      throw err;
+    }
   };
 
   const handleOpenComposeWithRecipient = (recipient?: string | null) => {
@@ -1518,9 +1830,22 @@ export function MailboxHome({
   }, [unreadInboxCount, activeFolder, isRecoveryGmailVerified, userProfileLoading]);
 
   useEffect(() => {
-    if (userProfileLoading || !isRecoveryGmailVerified) return;
+    if (userProfileLoading || !isRecoveryGmailVerified || isScreenLocked) return;
 
     const handleGlobalShortcut = (e: KeyboardEvent) => {
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.altKey &&
+        e.key.toLowerCase() === 'k'
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        setUserMenuOpen(false);
+        setMobileSidebarOpen(false);
+        setCommandPaletteOpen((prev) => !prev);
+        return;
+      }
+
       const target = e.target as HTMLElement | null;
       const isSearchFocused = Boolean(
         target &&
@@ -1536,9 +1861,13 @@ export function MailboxHome({
       );
 
       const hasBlockingModal =
+        commandPaletteOpen ||
+        contactsModalOpen ||
         composeOpen ||
         securityModalOpen ||
         aliasesModalOpen ||
+        welcomeTourOpen ||
+        Boolean(printProofPayload) ||
         Boolean(vaultModalMode) ||
         Boolean(editingEmail) ||
         Boolean(unsendTarget) ||
@@ -1551,8 +1880,17 @@ export function MailboxHome({
           target.blur();
           return;
         }
-        // ComposeModal and AccountSecurityModal manage their own Escape handlers
-        if (composeOpen || securityModalOpen) return;
+        // CommandPaletteModal, ComposeModal, ContactsModal, AccountSecurityModal, PrintableProofModal, and WelcomeTourModal manage their own Escape handlers
+        if (
+          commandPaletteOpen ||
+          contactsModalOpen ||
+          composeOpen ||
+          securityModalOpen ||
+          welcomeTourOpen ||
+          Boolean(printProofPayload)
+        ) {
+          return;
+        }
 
         if (confirmEmptyTrashOpen) {
           if (!emptyingTrash) setConfirmEmptyTrashOpen(false);
@@ -1648,9 +1986,14 @@ export function MailboxHome({
   }, [
     userProfileLoading,
     isRecoveryGmailVerified,
+    isScreenLocked,
+    commandPaletteOpen,
+    contactsModalOpen,
     composeOpen,
     securityModalOpen,
     aliasesModalOpen,
+    welcomeTourOpen,
+    printProofPayload,
     savingAlias,
     burningAlias,
     vaultModalMode,
@@ -1745,6 +2088,86 @@ export function MailboxHome({
       clearTypingIndicatorRef.current();
     };
   }, []);
+
+  const appLockPinHash = userProfile?.appLockPinHash || null;
+  const hasAppLockEnabled = Boolean(appLockPinHash);
+  const appLockTimeoutMinutes = normalizeAppLockTimeout(
+    userProfile?.appLockTimeoutMinutes
+  );
+
+  const triggerScreenLock = useCallback(() => {
+    if (!hasAppLockEnabled) return;
+    setUserMenuOpen(false);
+    setShowReplyEmojiPicker(false);
+    setShowReactionEmojiPicker(false);
+    setShowEditEmojiPicker(false);
+    setAntiCaptureRevealed(false);
+    clearTypingIndicatorRef.current();
+    setIsScreenLocked(true);
+  }, [hasAppLockEnabled]);
+
+  useEffect(() => {
+    if (!hasAppLockEnabled) {
+      setIsScreenLocked(false);
+      return;
+    }
+    if (
+      userProfileLoading ||
+      !isRecoveryGmailVerified ||
+      isScreenLocked ||
+      appLockTimeoutMinutes <= 0
+    ) {
+      return;
+    }
+
+    const timeoutMs = appLockTimeoutMinutes * 60 * 1000;
+    let idleTimerId: number | null = null;
+    let lastResetAt = Date.now();
+
+    const scheduleAutoLock = () => {
+      if (idleTimerId !== null) {
+        window.clearTimeout(idleTimerId);
+      }
+      idleTimerId = window.setTimeout(() => {
+        triggerScreenLock();
+      }, timeoutMs);
+    };
+
+    const handleActivity = () => {
+      const now = Date.now();
+      if (now - lastResetAt < 1000) return;
+      lastResetAt = now;
+      scheduleAutoLock();
+    };
+
+    scheduleAutoLock();
+
+    window.addEventListener('mousemove', handleActivity, { passive: true });
+    window.addEventListener('mousedown', handleActivity, { passive: true });
+    window.addEventListener('keydown', handleActivity, { passive: true });
+    window.addEventListener('touchstart', handleActivity, { passive: true });
+    window.addEventListener('pointerdown', handleActivity, { passive: true });
+    window.addEventListener('scroll', handleActivity, { passive: true });
+
+    return () => {
+      if (idleTimerId !== null) {
+        window.clearTimeout(idleTimerId);
+      }
+      window.removeEventListener('mousemove', handleActivity);
+      window.removeEventListener('mousedown', handleActivity);
+      window.removeEventListener('keydown', handleActivity);
+      window.removeEventListener('touchstart', handleActivity);
+      window.removeEventListener('pointerdown', handleActivity);
+      window.removeEventListener('scroll', handleActivity);
+    };
+  }, [
+    hasAppLockEnabled,
+    userProfileLoading,
+    isRecoveryGmailVerified,
+    isScreenLocked,
+    appLockTimeoutMinutes,
+    triggerScreenLock,
+  ]);
 
   // Debounced (2s) typing_indicators/{pairId} writer for inline reply
   useEffect(() => {
@@ -2053,6 +2476,39 @@ export function MailboxHome({
       );
       return next;
     });
+  };
+
+  const handleCommandLockScreen = () => {
+    if (hasAppLockEnabled) {
+      triggerScreenLock();
+      return;
+    }
+    setSecurityModalOpen(true);
+    setToastMessage('Set an App Lock PIN in Security Center to lock the screen.');
+  };
+
+  const handleCommandSelectEmail = (emailItem: DakBoxEmail) => {
+    if (emailItem.folder === 'vault' && !vaultUnlocked) {
+      handleSelectFolder('vault');
+      return;
+    }
+    setMobileSidebarOpen(false);
+    const targetFolder: MailboxNavFolder =
+      activeFolder === 'starred' && emailItem.isStarred
+        ? 'starred'
+        : emailItem.folder === 'sent'
+          ? 'sent'
+          : emailItem.folder === 'vault'
+            ? 'vault'
+            : emailItem.folder === 'trash'
+              ? 'trash'
+              : 'inbox';
+
+    if (targetFolder !== 'vault' && vaultUnlocked) {
+      setVaultUnlocked(false);
+    }
+    setActiveFolder(targetFolder);
+    void handleOpenEmail(emailItem);
   };
 
   const handleChangeAvailabilityStatus = async (
@@ -2807,6 +3263,45 @@ export function MailboxHome({
     });
   };
 
+  const handleApplyEditMarkdown = (action: MarkdownFormatAction) => {
+    const el = editTextareaRef.current;
+    const rawStart = el ? el.selectionStart : editSelectionRef.current.start;
+    const rawEnd = el ? el.selectionEnd : editSelectionRef.current.end;
+
+    const result = applyMarkdownFormat({
+      value: editBody,
+      selectionStart: rawStart ?? editBody.length,
+      selectionEnd: rawEnd ?? rawStart ?? editBody.length,
+      action,
+      maxLength: BODY_MAX_LENGTH,
+    });
+
+    if (result.truncated) {
+      setEditError(
+        `Message body cannot exceed ${BODY_MAX_LENGTH.toLocaleString()} characters.`
+      );
+      return;
+    }
+
+    editSelectionRef.current = {
+      start: result.nextSelectionStart,
+      end: result.nextSelectionEnd,
+    };
+    setEditBody(result.nextValue);
+    if (editError) setEditError(null);
+
+    requestAnimationFrame(() => {
+      const target = editTextareaRef.current;
+      if (target) {
+        target.focus();
+        target.setSelectionRange(
+          result.nextSelectionStart,
+          result.nextSelectionEnd
+        );
+      }
+    });
+  };
+
   const handleCopyProofId = async (proofHash: string) => {
     if (!proofHash) return;
     try {
@@ -3025,6 +3520,78 @@ export function MailboxHome({
     }
   };
 
+  const handleToggleRead = async (
+    e: React.MouseEvent | null,
+    emailItem: DakBoxEmail
+  ) => {
+    if (e) e.stopPropagation();
+
+    const isSentCopy =
+      emailItem.folder === 'sent' ||
+      (emailItem.folder === 'trash' && emailItem.previousFolder === 'sent');
+    if (isSentCopy) {
+      setToastMessage('Sent mail status reflects recipient Seen receipts.');
+      return;
+    }
+
+    const nextRead = !emailItem.isRead;
+    const nowDate = new Date();
+
+    setEmails((prev) =>
+      prev.map((item) =>
+        item.id === emailItem.id
+          ? {
+              ...item,
+              isRead: nextRead,
+              ...(nextRead && !item.readAt ? { readAt: nowDate } : {}),
+            }
+          : item
+      )
+    );
+
+    const firestoreUpdates: Record<string, unknown> = {
+      isRead: nextRead,
+      updatedAt: serverTimestamp(),
+    };
+    if (nextRead && !emailItem.readAt) {
+      firestoreUpdates.readAt = serverTimestamp();
+    }
+
+    const emailPath = `emails/${emailItem.id}`;
+    try {
+      await updateDoc(doc(db, 'emails', emailItem.id), firestoreUpdates);
+      if (nextRead && !emailItem.readAt && emailItem.linkedDocId) {
+        try {
+          await updateDoc(doc(db, 'emails', emailItem.linkedDocId), {
+            isRead: true,
+            readAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } catch {
+          // Sender may have deleted their sent copy
+        }
+      }
+      setToastMessage(nextRead ? 'Marked as read' : 'Marked as unread');
+    } catch (error) {
+      setEmails((prev) =>
+        prev.map((item) =>
+          item.id === emailItem.id
+            ? { ...item, isRead: emailItem.isRead, readAt: emailItem.readAt }
+            : item
+        )
+      );
+      if (isPermissionError(error)) {
+        try {
+          handleFirestoreError(error, OperationType.UPDATE, emailPath);
+        } catch (wrapped) {
+          setFatalError(wrapped as Error);
+          return;
+        }
+      }
+      setToastMessage('Could not update read status. Please try again.');
+    }
+  };
+
   const handleMoveToTrash = async (
     e: React.MouseEvent | null,
     emailItem: DakBoxEmail
@@ -3056,7 +3623,12 @@ export function MailboxHome({
         previousFolder: prevFolder,
         updatedAt: serverTimestamp(),
       });
-      setToastMessage('Moved to Trash 🗑️');
+      setToastMessage(null);
+      setUndoTrashToast({
+        email: { ...emailItem, folder: 'trash', previousFolder: prevFolder },
+        message: 'Moved to Trash',
+        key: Date.now(),
+      });
     } catch (error) {
       setEmails((prev) =>
         prev.map((item) =>
@@ -3308,6 +3880,43 @@ export function MailboxHome({
       if (target) {
         target.focus();
         target.setSelectionRange(nextCursor, nextCursor);
+      }
+    });
+  };
+
+  const handleApplyReplyMarkdown = (action: MarkdownFormatAction) => {
+    const el = replyTextareaRef.current;
+    const rawStart = el ? el.selectionStart : replySelectionRef.current.start;
+    const rawEnd = el ? el.selectionEnd : replySelectionRef.current.end;
+
+    const result = applyMarkdownFormat({
+      value: replyBody,
+      selectionStart: rawStart ?? replyBody.length,
+      selectionEnd: rawEnd ?? rawStart ?? replyBody.length,
+      action,
+      maxLength: 10000,
+    });
+
+    if (result.truncated) {
+      setReplyError('Reply body cannot exceed 10,000 characters.');
+      return;
+    }
+
+    replySelectionRef.current = {
+      start: result.nextSelectionStart,
+      end: result.nextSelectionEnd,
+    };
+    setReplyBody(result.nextValue);
+    if (replyError) setReplyError(null);
+
+    requestAnimationFrame(() => {
+      const target = replyTextareaRef.current;
+      if (target) {
+        target.focus();
+        target.setSelectionRange(
+          result.nextSelectionStart,
+          result.nextSelectionEnd
+        );
       }
     });
   };
@@ -3673,6 +4282,7 @@ export function MailboxHome({
   const handleSignOut = async () => {
     setSigningOut(true);
     clearTypingIndicator();
+    setIsScreenLocked(false);
     setVaultUnlocked(false);
     setDecryptedBody(null);
     setUnlockPasswordInput('');
@@ -3689,6 +4299,7 @@ export function MailboxHome({
     setUserMenuOpen(false);
     setSigningOut(true);
     clearTypingIndicator();
+    setIsScreenLocked(false);
     setVaultUnlocked(false);
     setDecryptedBody(null);
     setUnlockPasswordInput('');
@@ -4467,7 +5078,15 @@ export function MailboxHome({
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col transition-colors duration-150">
+    <>
+      <div
+        aria-hidden={isScreenLocked}
+        className={`dakbox-no-print min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col transition-all duration-200 ${
+          isScreenLocked
+            ? 'pointer-events-none select-none blur-xl opacity-35 scale-[0.995]'
+            : ''
+        }`}
+      >
       {/* Top Header */}
       <header className="sticky top-0 z-30 w-full border-b border-slate-200/80 dark:border-slate-800 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md">
         <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-3 sm:gap-4 px-4 sm:px-6 py-3">
@@ -4495,9 +5114,9 @@ export function MailboxHome({
             </button>
           </div>
 
-          {/* Middle: Search Bar */}
-          <div className="hidden md:flex flex-1 max-w-xl">
-            <div className="relative w-full">
+          {/* Middle: Search Bar + Quick Command Palette Pill */}
+          <div className="hidden md:flex flex-1 items-center gap-2 max-w-xl">
+            <div className="relative flex-1 min-w-0">
               <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
               <input
                 ref={desktopSearchInputRef}
@@ -4526,6 +5145,20 @@ export function MailboxHome({
                 </kbd>
               )}
             </div>
+
+            <button
+              type="button"
+              onClick={() => setCommandPaletteOpen(true)}
+              aria-label="Open Command Palette (Ctrl+K or Cmd+K)"
+              title="Open Command Palette (Ctrl+K / Cmd+K)"
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 shadow-2xs transition-all hover:border-blue-300 dark:hover:border-blue-500/40 hover:bg-blue-50/70 dark:hover:bg-blue-500/15 hover:text-blue-700 dark:hover:text-blue-300 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Zap className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+              <span className="hidden xl:inline">Commands</span>
+              <kbd className="rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                ⌘K
+              </kbd>
+            </button>
           </div>
 
           {/* Right: Split View Toggle, Theme Toggle, Aliases, User Menu, Logout */}
@@ -4651,6 +5284,19 @@ export function MailboxHome({
                 </span>
               )}
             </button>
+
+            {hasAppLockEnabled && (
+              <button
+                type="button"
+                onClick={triggerScreenLock}
+                aria-label="Lock Screen"
+                title="Lock Screen 🔒"
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 xl:px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 shadow-2xs transition-all hover:bg-slate-50 dark:hover:bg-slate-700 hover:border-blue-300 dark:hover:border-blue-500/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap shrink-0"
+              >
+                <Lock className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                <span className="hidden xl:inline">Lock Screen 🔒</span>
+              </button>
+            )}
 
             <div ref={userMenuRef} className="relative">
               <button
@@ -4859,6 +5505,18 @@ export function MailboxHome({
                         ⇧P
                       </kbd>
                     </button>
+
+                    {hasAppLockEnabled && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={triggerScreenLock}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white whitespace-nowrap"
+                      >
+                        <Lock className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                        <span>Lock Screen 🔒</span>
+                      </button>
+                    )}
                   </div>
 
                   {/* Saved Accounts Switcher (No passwords stored) */}
@@ -4981,9 +5639,9 @@ export function MailboxHome({
           </div>
         </div>
 
-        {/* Mobile Search Bar Row */}
-        <div className="border-t border-slate-100 dark:border-slate-800 px-4 py-2.5 md:hidden">
-          <div className="relative w-full">
+        {/* Mobile Search Bar & Quick Command Pill Row */}
+        <div className="border-t border-slate-100 dark:border-slate-800 px-4 py-2.5 md:hidden flex items-center gap-2">
+          <div className="relative flex-1 min-w-0">
             <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
             <input
               ref={mobileSearchInputRef}
@@ -5005,6 +5663,15 @@ export function MailboxHome({
               </button>
             )}
           </div>
+          <button
+            type="button"
+            onClick={() => setCommandPaletteOpen(true)}
+            aria-label="Open Command Palette"
+            className="inline-flex min-h-[40px] items-center gap-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Zap className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+            <span className="font-mono">⌘K</span>
+          </button>
         </div>
       </header>
 
@@ -5182,6 +5849,25 @@ export function MailboxHome({
                 </span>
               )}
             </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setMobileSidebarOpen(false);
+                setContactsModalOpen(true);
+              }}
+              className="w-full min-h-[42px] flex items-center justify-between gap-3 rounded-xl px-3.5 py-2 text-sm font-medium text-slate-700 dark:text-slate-300 transition-all hover:bg-sky-50/80 dark:hover:bg-sky-500/15 hover:text-sky-900 dark:hover:text-sky-200 whitespace-nowrap cursor-pointer"
+            >
+              <span className="flex items-center gap-3">
+                <Users className="h-4 w-4 shrink-0 text-sky-600 dark:text-sky-400" />
+                <span>Contacts</span>
+              </span>
+              {contacts.length > 0 && (
+                <span className="rounded-md bg-sky-100 dark:bg-sky-500/20 px-2 py-0.5 font-mono text-xs font-semibold tabular-nums text-sky-800 dark:text-sky-200">
+                  {contacts.length}
+                </span>
+              )}
+            </button>
           </nav>
 
           {/* Compact Account Footer inside Sidebar */}
@@ -5354,6 +6040,21 @@ export function MailboxHome({
                       </button>
 
                       <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPrintProofPayload({
+                              email: selectedEmail,
+                              decryptedBody,
+                            })
+                          }
+                          title="Print or Save Official Digital Proof PDF"
+                          aria-label="Print / Save PDF"
+                          className="hidden md:inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-sm font-medium text-slate-700 dark:text-slate-200 shadow-2xs transition-all hover:bg-slate-50 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <Printer className="h-4 w-4 text-slate-500 dark:text-slate-400" />
+                          <span>Print / Save PDF 📄</span>
+                        </button>
                         {selectedEmail.folder === 'trash' ? (
                           <>
                             <button
@@ -5607,6 +6308,20 @@ export function MailboxHome({
                           <span>Reply</span>
                         </button>
 
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPrintProofPayload({
+                              email: selectedEmail,
+                              decryptedBody,
+                            })
+                          }
+                          className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <Printer className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
+                          <span>Print / Save PDF 📄</span>
+                        </button>
+
                         {selectedEmail.senderUid === firebaseUser.uid && (
                           <>
                             <span
@@ -5829,6 +6544,19 @@ export function MailboxHome({
                             senderDirEntry?.displayName ||
                             selectedEmail.senderName ||
                             selectedEmail.senderEmail;
+                          const isSenderSaved = savedContactEmailSet.has(
+                            selectedEmail.senderEmail.trim().toLowerCase()
+                          );
+                          const recipientClean =
+                            selectedEmail.recipientEmail.trim().toLowerCase();
+                          const recipientDirEntry =
+                            resolveDirectoryEntryForEmail(recipientClean);
+                          const recipientDisplay =
+                            recipientDirEntry?.displayName ||
+                            selectedEmail.recipientName ||
+                            selectedEmail.recipientEmail;
+                          const isRecipientSaved =
+                            savedContactEmailSet.has(recipientClean);
                           return (
                             <div className="flex items-start gap-3.5 min-w-0">
                               <UserHoverCard
@@ -5838,8 +6566,14 @@ export function MailboxHome({
                                 isSystemVerified={isVerifiedSystemMail(
                                   selectedEmail
                                 )}
+                                isContactSaved={isSenderSaved}
                                 disabled={privacyMode}
                                 onSendMail={handleOpenComposeWithRecipient}
+                                onSaveContact={handleSaveContactFromHover}
+                                onOpenContacts={() =>
+                                  setContactsModalOpen(true)
+                                }
+                                onDirectoryFetched={handleDirectoryFetched}
                               >
                                 <UserAvatar
                                   displayName={senderDisplay}
@@ -5866,8 +6600,14 @@ export function MailboxHome({
                                     isSystemVerified={isVerifiedSystemMail(
                                       selectedEmail
                                     )}
+                                    isContactSaved={isSenderSaved}
                                     disabled={privacyMode}
                                     onSendMail={handleOpenComposeWithRecipient}
+                                    onSaveContact={handleSaveContactFromHover}
+                                    onOpenContacts={() =>
+                                      setContactsModalOpen(true)
+                                    }
+                                    onDirectoryFetched={handleDirectoryFetched}
                                   >
                                     <span className="font-semibold text-slate-900 dark:text-slate-100 hover:underline decoration-slate-300 dark:decoration-slate-600 underline-offset-2 cursor-pointer">
                                       {senderDisplay}
@@ -5883,13 +6623,30 @@ export function MailboxHome({
                                 </span>
                               )}
                             </div>
-                            <p className="text-xs text-slate-500 dark:text-slate-400">
-                              To:{' '}
-                              <span className="font-mono text-slate-700 dark:text-slate-300">
-                                {selectedEmail.recipientName
-                                  ? `${selectedEmail.recipientName} <${selectedEmail.recipientEmail}>`
-                                  : selectedEmail.recipientEmail}
-                              </span>
+                            <p className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-1">
+                              <span>To:</span>
+                              <UserHoverCard
+                                email={selectedEmail.recipientEmail}
+                                displayName={recipientDisplay}
+                                directoryEntry={recipientDirEntry}
+                                isSystemVerified={isReservedDakBoxEmail(
+                                  recipientClean
+                                )}
+                                isContactSaved={isRecipientSaved}
+                                disabled={privacyMode}
+                                onSendMail={handleOpenComposeWithRecipient}
+                                onSaveContact={handleSaveContactFromHover}
+                                onOpenContacts={() =>
+                                  setContactsModalOpen(true)
+                                }
+                                onDirectoryFetched={handleDirectoryFetched}
+                              >
+                                <span className="font-mono text-slate-700 dark:text-slate-300 hover:underline decoration-slate-300 dark:decoration-slate-600 underline-offset-2 cursor-pointer">
+                                  {selectedEmail.recipientName
+                                    ? `${selectedEmail.recipientName} <${selectedEmail.recipientEmail}>`
+                                    : selectedEmail.recipientEmail}
+                                </span>
+                              </UserHoverCard>
                             </p>
                           </div>
                         </div>
@@ -6186,25 +6943,29 @@ export function MailboxHome({
                                       </div>
 
                                       <div
-                                        className={`relative z-0 text-[15px] leading-7 text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-words select-none transition duration-150 ${
+                                        className={`relative z-0 text-[15px] leading-7 text-slate-800 dark:text-slate-200 break-words select-none transition duration-150 ${
                                           antiCaptureRevealed
                                             ? 'blur-none'
                                             : 'blur-md'
                                         }`}
                                       >
-                                        {activeMessageText}
+                                        <SafeMarkdownRenderer
+                                          text={activeMessageText || ''}
+                                        />
                                       </div>
                                     </div>
                                   </div>
                                 ) : (
                                   <div
-                                    className={`text-[15px] leading-7 text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-words ${
+                                    className={`text-[15px] leading-7 text-slate-800 dark:text-slate-200 break-words ${
                                       privacyMode
                                         ? 'blur-sm transition duration-200 group-hover/reading:blur-none select-none group-hover/reading:select-auto'
                                         : 'transition duration-200'
                                     }`}
                                   >
-                                    {activeMessageText}
+                                    <SafeMarkdownRenderer
+                                      text={activeMessageText || ''}
+                                    />
                                   </div>
                                 )}
                               </div>
@@ -6545,6 +7306,11 @@ export function MailboxHome({
                                   )}
 
                                   <div>
+                                    <MarkdownToolbar
+                                      compact
+                                      disabled={replySending}
+                                      onFormat={handleApplyReplyMarkdown}
+                                    />
                                     <textarea
                                       ref={replyTextareaRef}
                                       rows={5}
@@ -6560,8 +7326,8 @@ export function MailboxHome({
                                       onKeyUp={syncReplyCursorPosition}
                                       onSelect={syncReplyCursorPosition}
                                       onBlur={syncReplyCursorPosition}
-                                      placeholder={`Write your reply to ${meta.replyToName}...`}
-                                      className="block w-full resize-y min-h-[130px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-3 text-sm leading-relaxed text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-100 dark:disabled:bg-slate-800"
+                                      placeholder={`Write your reply to ${meta.replyToName}... Supports **bold**, *italic*, \`code\`, - lists, and > quotes.`}
+                                      className="block w-full resize-y min-h-[130px] rounded-b-xl rounded-t-none border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-3 text-sm leading-relaxed text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-100 dark:disabled:bg-slate-800"
                                     />
                                   </div>
 
@@ -6987,28 +7753,16 @@ export function MailboxHome({
                     </p>
                   </div>
                 ) : visibleEmails.length === 0 ? (
-                  <div className="flex flex-1 flex-col items-center justify-center px-6 py-16 text-center">
-                    <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
-                      {searchQuery ? (
-                        <Search className="h-5 w-5" />
-                      ) : activeFolder === 'starred' ? (
-                        <Star className="h-5 w-5" />
-                      ) : activeFolder === 'sent' ? (
-                        <Send className="h-5 w-5" />
-                      ) : activeFolder === 'vault' ? (
-                        <Lock className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
-                      ) : activeFolder === 'trash' ? (
-                        <Trash2 className="h-5 w-5 text-rose-500 dark:text-rose-400" />
-                      ) : (
-                        <Inbox className="h-5 w-5" />
-                      )}
-                    </div>
+                  <div className="flex flex-1 flex-col items-center justify-center px-6 py-14 text-center">
+                    <EmptyStateIllustration
+                      variant={searchQuery ? 'search' : activeFolder}
+                    />
 
-                    <h2 className="mt-4 font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
+                    <h2 className="mt-3 font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
                       {searchQuery
                         ? 'No matching emails'
                         : activeFolder === 'inbox'
-                          ? 'Your Inbox is empty'
+                          ? 'Inbox Zero! ✨'
                           : activeFolder === 'starred'
                             ? 'No starred emails'
                             : activeFolder === 'vault'
@@ -7092,9 +7846,20 @@ export function MailboxHome({
 
                       return (
                         <li key={emailItem.id}>
-                          <div
-                            role="button"
-                            tabIndex={0}
+                          <SwipeableEmailRow
+                            canSwipeRead={!isSentCopy}
+                            canSwipeTrash={emailItem.folder !== 'trash'}
+                            isRead={Boolean(emailItem.isRead)}
+                            onSwipeRight={() =>
+                              void handleToggleRead(null, emailItem)
+                            }
+                            onSwipeLeft={() =>
+                              void handleMoveToTrash(null, emailItem)
+                            }
+                          >
+                            <div
+                              role="button"
+                              tabIndex={0}
                             onClick={() => handleOpenEmail(emailItem)}
                             onKeyDown={(e) => {
                               if (e.key === 'Enter' || e.key === ' ') {
@@ -7140,8 +7905,14 @@ export function MailboxHome({
                               displayName={avatarName}
                               directoryEntry={rowDirEntry}
                               isSystemVerified={isVerifiedSystemMail(emailItem)}
+                              isContactSaved={savedContactEmailSet.has(
+                                avatarSeed.trim().toLowerCase()
+                              )}
                               disabled={privacyMode}
                               onSendMail={handleOpenComposeWithRecipient}
+                              onSaveContact={handleSaveContactFromHover}
+                              onOpenContacts={() => setContactsModalOpen(true)}
+                              onDirectoryFetched={handleDirectoryFetched}
                             >
                               <UserAvatar
                                 displayName={avatarName}
@@ -7175,19 +7946,38 @@ export function MailboxHome({
                                       className="h-2 w-2 rounded-full bg-blue-600 dark:bg-blue-400 shrink-0"
                                     />
                                   )}
-                                  <p
-                                    className={`truncate text-sm ${
-                                      isUnread
-                                        ? 'font-semibold text-slate-900 dark:text-white'
-                                        : 'font-medium text-slate-700 dark:text-slate-300'
-                                    } ${
-                                      privacyMode
-                                        ? 'blur-sm transition duration-200 group-hover/row:blur-none group-focus-visible/row:blur-none select-none group-hover/row:select-auto'
-                                        : 'transition duration-200'
-                                    }`}
+                                  <UserHoverCard
+                                    email={avatarSeed}
+                                    displayName={avatarName}
+                                    directoryEntry={rowDirEntry}
+                                    isSystemVerified={isVerifiedSystemMail(
+                                      emailItem
+                                    )}
+                                    isContactSaved={savedContactEmailSet.has(
+                                      avatarSeed.trim().toLowerCase()
+                                    )}
+                                    disabled={privacyMode}
+                                    onSendMail={handleOpenComposeWithRecipient}
+                                    onSaveContact={handleSaveContactFromHover}
+                                    onOpenContacts={() =>
+                                      setContactsModalOpen(true)
+                                    }
+                                    onDirectoryFetched={handleDirectoryFetched}
                                   >
-                                    {primaryParty}
-                                  </p>
+                                    <p
+                                      className={`truncate text-sm hover:underline decoration-slate-300 dark:decoration-slate-600 underline-offset-2 ${
+                                        isUnread
+                                          ? 'font-semibold text-slate-900 dark:text-white'
+                                          : 'font-medium text-slate-700 dark:text-slate-300'
+                                      } ${
+                                        privacyMode
+                                          ? 'blur-sm transition duration-200 group-hover/row:blur-none group-focus-visible/row:blur-none select-none group-hover/row:select-auto'
+                                          : 'transition duration-200'
+                                      }`}
+                                    >
+                                      {primaryParty}
+                                    </p>
+                                  </UserHoverCard>
                                 </div>
 
                                 {desktopSplitView && (
@@ -7326,9 +8116,9 @@ export function MailboxHome({
                                           ? '🔐 Password-locked encrypted message'
                                           : emailItem.antiCapture
                                             ? '🛡️ Protected Anti-Capture message'
-                                            : emailItem.body
-                                                .replace(/\s+/g, ' ')
-                                                .trim()}
+                                            : stripMarkdownForPreview(
+                                                emailItem.body
+                                              )}
                                       </span>
                                     </>
                                   )}
@@ -7346,9 +8136,9 @@ export function MailboxHome({
                                       ? '🔐 Password-locked encrypted message'
                                       : emailItem.antiCapture
                                         ? '🛡️ Protected Anti-Capture message'
-                                        : emailItem.body
-                                            .replace(/\s+/g, ' ')
-                                            .trim()}
+                                        : stripMarkdownForPreview(
+                                            emailItem.body
+                                          )}
                                   </p>
                                 )}
 
@@ -7615,6 +8405,7 @@ export function MailboxHome({
                               </div>
                             </div>
                           </div>
+                          </SwipeableEmailRow>
                         </li>
                       );
                     })}
@@ -8103,24 +8894,31 @@ export function MailboxHome({
                     </span>
                   </div>
 
-                  <textarea
-                    ref={editTextareaRef}
-                    id="edit-email-body"
-                    rows={8}
-                    maxLength={BODY_MAX_LENGTH}
-                    disabled={editSaving}
-                    value={editBody}
-                    onChange={(e) => {
-                      setEditBody(e.target.value);
-                      syncEditCursorPosition();
-                      if (editError) setEditError(null);
-                    }}
-                    onClick={syncEditCursorPosition}
-                    onKeyUp={syncEditCursorPosition}
-                    onSelect={syncEditCursorPosition}
-                    onBlur={syncEditCursorPosition}
-                    className="mt-1.5 block w-full resize-y min-h-[180px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-3 text-sm leading-relaxed text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50 dark:disabled:bg-slate-900"
-                  />
+                  <div className="mt-1.5">
+                    <MarkdownToolbar
+                      compact
+                      disabled={editSaving}
+                      onFormat={handleApplyEditMarkdown}
+                    />
+                    <textarea
+                      ref={editTextareaRef}
+                      id="edit-email-body"
+                      rows={8}
+                      maxLength={BODY_MAX_LENGTH}
+                      disabled={editSaving}
+                      value={editBody}
+                      onChange={(e) => {
+                        setEditBody(e.target.value);
+                        syncEditCursorPosition();
+                        if (editError) setEditError(null);
+                      }}
+                      onClick={syncEditCursorPosition}
+                      onKeyUp={syncEditCursorPosition}
+                      onSelect={syncEditCursorPosition}
+                      onBlur={syncEditCursorPosition}
+                      className="block w-full resize-y min-h-[180px] rounded-b-xl rounded-t-none border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-3 text-sm leading-relaxed text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15 disabled:bg-slate-50 dark:disabled:bg-slate-900"
+                    />
+                  </div>
                 </div>
               </div>
 
@@ -8641,7 +9439,77 @@ export function MailboxHome({
         onClose={() => setLightboxImage(null)}
       />
 
-      {toastMessage && (
+      <ContactsModal
+        isOpen={contactsModalOpen}
+        contacts={contacts}
+        contactsLoading={contactsLoading}
+        directoryCache={directoryCache}
+        onAddContact={handleAddContact}
+        onDeleteContact={handleDeleteContact}
+        onSendMail={(recipient) => handleOpenComposeWithRecipient(recipient)}
+        onClose={() => setContactsModalOpen(false)}
+      />
+
+      <CommandPaletteModal
+        isOpen={commandPaletteOpen}
+        isDark={isDark}
+        privacyMode={privacyMode}
+        vaultUnlocked={vaultUnlocked}
+        hasAppLockEnabled={hasAppLockEnabled}
+        unreadInboxCount={unreadInboxCount}
+        emails={emails}
+        contacts={contacts}
+        directoryCache={directoryCache}
+        currentUserUid={firebaseUser.uid}
+        currentUserEmail={emailAddress}
+        onClose={() => setCommandPaletteOpen(false)}
+        onCompose={(recipient) => handleOpenComposeWithRecipient(recipient)}
+        onNavigateFolder={(folder) => handleSelectFolder(folder)}
+        onToggleTheme={toggleTheme}
+        onTogglePrivacyMode={handleTogglePrivacyMode}
+        onLockScreen={handleCommandLockScreen}
+        onOpenSecurityCenter={() => setSecurityModalOpen(true)}
+        onOpenContacts={() => setContactsModalOpen(true)}
+        onSelectEmail={handleCommandSelectEmail}
+      />
+
+      {undoTrashToast && (
+        <div
+          key={undoTrashToast.key}
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-24 right-4 left-4 sm:left-auto sm:right-5 md:bottom-5 z-50 flex items-center justify-between gap-3 rounded-xl border border-slate-700/90 dark:border-slate-700 bg-slate-900 dark:bg-slate-800 px-4 py-3 text-sm font-medium text-white shadow-xl animate-dakbox-slide-up"
+        >
+          <span className="flex items-center gap-2.5 min-w-0">
+            <Trash2 className="h-4 w-4 shrink-0 text-red-400" />
+            <span className="truncate">{undoTrashToast.message}</span>
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                const target = undoTrashToast.email;
+                setUndoTrashToast(null);
+                void handleRestoreFromTrash(null, target);
+              }}
+              className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-xs font-semibold text-white transition-colors hover:bg-blue-500 cursor-pointer"
+            >
+              <RotateCcw className="h-3 w-3" />
+              <span>Undo</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setUndoTrashToast(null)}
+              aria-label="Dismiss undo notification"
+              className="flex h-6 w-6 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-800 dark:hover:bg-slate-700 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {toastMessage && !undoTrashToast && (
         <div
           role="status"
           aria-live="polite"
@@ -8661,6 +9529,38 @@ export function MailboxHome({
           </button>
         </div>
       )}
-    </div>
+      </div>
+
+      <PrintableProofModal
+        email={printProofPayload?.email ?? null}
+        decryptedBody={printProofPayload?.decryptedBody ?? null}
+        onClose={() => setPrintProofPayload(null)}
+      />
+
+      <WelcomeTourModal
+        isOpen={welcomeTourOpen && !isScreenLocked}
+        displayName={effectiveDisplayName}
+        dakboxEmail={emailAddress}
+        saving={welcomeTourSaving}
+        onComplete={() => void handleFinishWelcomeTour()}
+        onSkip={() => void handleFinishWelcomeTour()}
+      />
+
+      {isScreenLocked && appLockPinHash && (
+        <ScreenLockOverlay
+          isOpen={isScreenLocked}
+          uid={firebaseUser.uid}
+          appLockPinHash={appLockPinHash}
+          displayName={effectiveDisplayName}
+          emailAddress={emailAddress}
+          avatarUrl={effectiveAvatarUrl}
+          avatarColor={effectiveAvatarColor}
+          avatarEmoji={effectiveAvatarEmoji}
+          signingOut={signingOut}
+          onUnlocked={() => setIsScreenLocked(false)}
+          onLogout={handleSignOut}
+        />
+      )}
+    </>
   );
 }

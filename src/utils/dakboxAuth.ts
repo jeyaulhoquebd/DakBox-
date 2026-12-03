@@ -3,7 +3,8 @@ import { Timestamp } from 'firebase/firestore';
 export const DAKBOX_DOMAIN = '@dakbox.com';
 export const SYSTEM_VERIFY_EMAIL = 'verify@dakbox.com';
 export const SYSTEM_SECURITY_EMAIL = 'security@dakbox.com';
-export const RESERVED_LOCAL_PARTS = ['verify', 'security'] as const;
+export const SYSTEM_TEAM_EMAIL = 'team@dakbox.com';
+export const RESERVED_LOCAL_PARTS = ['verify', 'security', 'team'] as const;
 export const DISPLAY_NAME_MAX_LENGTH = 80;
 export const FIRST_NAME_MAX_LENGTH = 40;
 export const LAST_NAME_MAX_LENGTH = 40;
@@ -126,6 +127,27 @@ export interface UserDirectoryEntry {
   createdAt?: Timestamp | null;
 }
 
+export type AppLockTimeoutMinutes = 0 | 2 | 5 | 15;
+
+export interface AppLockTimeoutOption {
+  value: AppLockTimeoutMinutes;
+  label: string;
+}
+
+export const APP_LOCK_TIMEOUT_OPTIONS: readonly AppLockTimeoutOption[] = [
+  { value: 0, label: 'Off' },
+  { value: 2, label: '2 Minutes' },
+  { value: 5, label: '5 Minutes' },
+  { value: 15, label: '15 Minutes' },
+] as const;
+
+export function normalizeAppLockTimeout(raw: unknown): AppLockTimeoutMinutes {
+  if (raw === 0 || raw === 2 || raw === 5 || raw === 15) {
+    return raw;
+  }
+  return 0;
+}
+
 export interface UserProfile {
   uid: string;
   dakboxEmail?: string;
@@ -146,6 +168,9 @@ export interface UserProfile {
   avatarUrl?: string | null;
   avatarColor?: string | null;
   avatarEmoji?: string | null;
+  appLockPinHash?: string | null;
+  appLockTimeoutMinutes?: AppLockTimeoutMinutes;
+  hasCompletedTour?: boolean;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
@@ -201,8 +226,9 @@ export function isVerifiedSystemMail(email: {
 }): boolean {
   const sender = (email.senderEmail || '').trim().toLowerCase();
   return (
-    email.type === 'system_verify' &&
-    (sender === SYSTEM_VERIFY_EMAIL || sender === SYSTEM_SECURITY_EMAIL)
+    (email.type === 'system_verify' &&
+      (sender === SYSTEM_VERIFY_EMAIL || sender === SYSTEM_SECURITY_EMAIL)) ||
+    sender === SYSTEM_TEAM_EMAIL
   );
 }
 
@@ -727,6 +753,23 @@ export async function hashVaultPin(uid: string, pin: string): Promise<string> {
   if (typeof window === 'undefined' || !window.crypto?.subtle) {
     throw new Error(
       'Web Crypto API is unavailable in this browser to hash your Secret Vault PIN.'
+    );
+  }
+  const encoded = new TextEncoder().encode(input);
+  const digest = await window.crypto.subtle.digest('SHA-256', encoded);
+  return Array.from(new Uint8Array(digest))
+    .map((byte) => byte.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export async function hashAppLockPin(
+  uid: string,
+  pin: string
+): Promise<string> {
+  const input = `${uid}:applock:${pin}`;
+  if (typeof window === 'undefined' || !window.crypto?.subtle) {
+    throw new Error(
+      'Web Crypto API is unavailable in this browser to hash your Screen Lock PIN.'
     );
   }
   const encoded = new TextEncoder().encode(input);

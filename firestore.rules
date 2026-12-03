@@ -42,7 +42,9 @@ service cloud.firestore {
     }
 
     function isReservedSystemEmail(email) {
-      return email == 'verify@dakbox.com' || email == 'security@dakbox.com';
+      return email == 'verify@dakbox.com'
+        || email == 'security@dakbox.com'
+        || email == 'team@dakbox.com';
     }
 
     function isValidCloudinaryUrl(url) {
@@ -153,6 +155,17 @@ service cloud.firestore {
         || (emoji is string && emoji.size() <= 32);
     }
 
+    function isValidAppLockPinHash(hash) {
+      return hash == null
+        || (hash is string
+          && hash.size() == 64
+          && hash.matches('^[a-f0-9]{64}$'));
+    }
+
+    function isValidAppLockTimeout(minutes) {
+      return minutes is int && minutes in [0, 2, 5, 15];
+    }
+
     function isValidLoginHistoryEntry(data) {
       return data.keys().hasAll(['deviceLabel', 'deviceId', 'loggedInAt'])
         && data.keys().hasOnly(['deviceLabel', 'deviceId', 'loggedInAt'])
@@ -164,11 +177,62 @@ service cloud.firestore {
         && data.loggedInAt == request.time;
     }
 
+    function isValidContactEntry(data, uidParam) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'email',
+          'displayName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid',
+          'email',
+          'displayName',
+          'avatarUrl',
+          'avatarColor',
+          'avatarEmoji',
+          'availabilityStatus',
+          'note',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerUid is string
+        && data.ownerUid.size() >= 1
+        && data.ownerUid.size() <= 128
+        && data.ownerUid == request.auth.uid
+        && data.ownerUid == uidParam
+        && isValidDakBoxEmail(data.email)
+        && !isReservedSystemEmail(data.email)
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 80
+        && (!('avatarUrl' in data) || isValidAvatarUrl(data.avatarUrl))
+        && (!('avatarColor' in data) || isValidAvatarColor(data.avatarColor))
+        && (!('avatarEmoji' in data) || isValidAvatarEmoji(data.avatarEmoji))
+        && (!('availabilityStatus' in data) || isValidAvailabilityStatus(data.availabilityStatus))
+        && (!('note' in data) || data.note == null || (data.note is string && data.note.size() <= 200))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isSelfSecurityAlertCreate(data) {
       return ('type' in data)
         && data.type == 'system_verify'
         && ('senderEmail' in data)
         && data.senderEmail == 'security@dakbox.com'
+        && data.ownerUid == request.auth.uid
+        && data.senderUid == request.auth.uid
+        && ('recipientUid' in data)
+        && data.recipientUid == request.auth.uid
+        && ('folder' in data)
+        && data.folder == 'inbox';
+    }
+
+    function isSelfWelcomeEmailCreate(data) {
+      return (!('type' in data) || data.type == 'user_mail')
+        && ('senderEmail' in data)
+        && data.senderEmail == 'team@dakbox.com'
         && data.ownerUid == request.auth.uid
         && data.senderUid == request.auth.uid
         && ('recipientUid' in data)
@@ -278,7 +342,10 @@ service cloud.firestore {
           'availabilityStatus',
           'avatarUrl',
           'avatarColor',
-          'avatarEmoji'
+          'avatarEmoji',
+          'appLockPinHash',
+          'appLockTimeoutMinutes',
+          'hasCompletedTour'
         ])
         && data.uid is string
         && data.uid.size() >= 1
@@ -305,6 +372,9 @@ service cloud.firestore {
         && (!('avatarUrl' in data) || isValidAvatarUrl(data.avatarUrl))
         && (!('avatarColor' in data) || isValidAvatarColor(data.avatarColor))
         && (!('avatarEmoji' in data) || isValidAvatarEmoji(data.avatarEmoji))
+        && (!('appLockPinHash' in data) || isValidAppLockPinHash(data.appLockPinHash))
+        && (!('appLockTimeoutMinutes' in data) || isValidAppLockTimeout(data.appLockTimeoutMinutes))
+        && (!('hasCompletedTour' in data) || data.hasCompletedTour is bool)
         && (!('createdAt' in data) || data.createdAt is timestamp)
         && (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
@@ -566,6 +636,9 @@ service cloud.firestore {
           'avatarUrl',
           'avatarColor',
           'avatarEmoji',
+          'appLockPinHash',
+          'appLockTimeoutMinutes',
+          'hasCompletedTour',
           'updatedAt'
         ]);
 
@@ -594,6 +667,57 @@ service cloud.firestore {
           && isValidId(logId)
           && request.auth.uid == uid;
       }
+
+      match /contacts/{contactId} {
+        allow get: if isSignedIn()
+          && isValidId(uid)
+          && isValidId(contactId)
+          && request.auth.uid == uid;
+
+        allow list: if isSignedIn()
+          && isValidId(uid)
+          && request.auth.uid == uid
+          && resource.data.ownerUid == request.auth.uid;
+
+        allow create: if isSignedIn()
+          && isValidId(uid)
+          && isValidId(contactId)
+          && contactId.size() == 64
+          && contactId.matches('^[a-f0-9]{64}$')
+          && request.auth.uid == uid
+          && isValidContactEntry(incoming(), uid)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/user_directory/$(incoming().email));
+
+        allow update: if isSignedIn()
+          && isValidId(uid)
+          && isValidId(contactId)
+          && request.auth.uid == uid
+          && resource != null
+          && isValidContactEntry(incoming(), uid)
+          && existing().ownerUid == request.auth.uid
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().email == existing().email
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName',
+            'avatarUrl',
+            'avatarColor',
+            'avatarEmoji',
+            'availabilityStatus',
+            'note',
+            'updatedAt'
+          ]);
+
+        allow delete: if isSignedIn()
+          && isValidId(uid)
+          && isValidId(contactId)
+          && request.auth.uid == uid
+          && resource != null
+          && existing().ownerUid == request.auth.uid;
+      }
     }
 
     match /emails/{emailId} {
@@ -621,6 +745,7 @@ service cloud.firestore {
         && (!('createdAt' in incoming()) || incoming().createdAt == request.time)
         && (!('senderEmail' in incoming())
           || isSelfSecurityAlertCreate(incoming())
+          || isSelfWelcomeEmailCreate(incoming())
           || (
             !isReservedSystemEmail(incoming().senderEmail)
             && (

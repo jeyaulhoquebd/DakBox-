@@ -38,15 +38,19 @@ import {
 } from 'lucide-react';
 import { auth, db } from '../firebase.js';
 import {
+  APP_LOCK_TIMEOUT_OPTIONS,
+  AppLockTimeoutMinutes,
   BRUTE_FORCE_COOLDOWN_MS,
   BRUTE_FORCE_MAX_ATTEMPTS,
   DAKBOX_DOMAIN,
   DISPLAY_NAME_MAX_LENGTH,
   downloadRecoveryBackupFile,
   generateBackupRecoveryKey,
+  hashAppLockPin,
   hashRecoveryKey,
   hashVaultPin,
   mapFirebaseAuthError,
+  normalizeAppLockTimeout,
   normalizeRecoveryGmail,
   UserProfile,
   validateDisplayName,
@@ -183,6 +187,18 @@ export function AccountSecurityModal({
 
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
+  // App-Wide Idle Screen Lock PIN state
+  const [appLockPinInput, setAppLockPinInput] = useState('');
+  const [appLockPinConfirm, setAppLockPinConfirm] = useState('');
+  const [appLockTimeoutInput, setAppLockTimeoutInput] =
+    useState<AppLockTimeoutMinutes>(0);
+  const [savingAppLock, setSavingAppLock] = useState(false);
+  const [savingAppLockTimeout, setSavingAppLockTimeout] = useState(false);
+  const [disablingAppLock, setDisablingAppLock] = useState(false);
+  const [appLockFormOpen, setAppLockFormOpen] = useState(false);
+  const [appLockError, setAppLockError] = useState<string | null>(null);
+  const [appLockSuccess, setAppLockSuccess] = useState<string | null>(null);
+
   // Recent Login History state
   const [loginHistory, setLoginHistory] = useState<LoginHistoryRecord[]>([]);
   const [loginHistoryLoading, setLoginHistoryLoading] = useState(false);
@@ -257,6 +273,15 @@ export function AccountSecurityModal({
     setVaultResetError(null);
     setVaultResetNotice(null);
     setVaultResetSuccess(false);
+
+    setAppLockPinInput('');
+    setAppLockPinConfirm('');
+    setAppLockTimeoutInput(
+      normalizeAppLockTimeout(userProfile?.appLockTimeoutMinutes)
+    );
+    setAppLockFormOpen(false);
+    setAppLockError(null);
+    setAppLockSuccess(null);
   }, [
     isOpen,
     effectiveDisplayName,
@@ -266,6 +291,7 @@ export function AccountSecurityModal({
     initialRecoveryGmail,
     userProfile?.recoveryGmail,
     userProfile?.recoveryGmailVerified,
+    userProfile?.appLockTimeoutMinutes,
   ]);
 
   const loadLoginHistory = async () => {
@@ -319,7 +345,10 @@ export function AccountSecurityModal({
     generatingKey ||
     savingVaultPin ||
     verifyingCurrentPin ||
-    verifyingVaultPassword;
+    verifyingVaultPassword ||
+    savingAppLock ||
+    savingAppLockTimeout ||
+    disablingAppLock;
 
   useEffect(() => {
     if (!isOpen) return;
@@ -353,6 +382,13 @@ export function AccountSecurityModal({
   const hasVaultPin = Boolean(
     userProfile?.vaultPinHash || userProfile?.vaultPin
   );
+  const hasAppLockPin = Boolean(userProfile?.appLockPinHash);
+  const savedAppLockTimeout = normalizeAppLockTimeout(
+    userProfile?.appLockTimeoutMinutes
+  );
+  const savedAppLockTimeoutLabel =
+    APP_LOCK_TIMEOUT_OPTIONS.find((opt) => opt.value === savedAppLockTimeout)
+      ?.label ?? 'Off';
 
   // Account Security Score calculation (+40% Verified Gmail, +30% Recovery Key, +30% Vault PIN)
   const scoreGmail = isSavedGmailVerified ? 40 : 0;
@@ -1054,6 +1090,168 @@ export function AccountSecurityModal({
       setVaultResetError('Could not save your new Vault PIN. Please try again.');
     } finally {
       setSavingVaultPin(false);
+    }
+  };
+
+  const handleSelectAppLockTimeout = async (
+    nextTimeout: AppLockTimeoutMinutes
+  ) => {
+    if (isBusy) return;
+    setAppLockError(null);
+    setAppLockSuccess(null);
+    setAppLockTimeoutInput(nextTimeout);
+
+    if (!hasAppLockPin) {
+      return;
+    }
+
+    setSavingAppLockTimeout(true);
+    const userDocPath = `users/${firebaseUser.uid}`;
+    const userRef = doc(db, 'users', firebaseUser.uid);
+
+    try {
+      await updateDoc(userRef, {
+        appLockTimeoutMinutes: nextTimeout,
+        updatedAt: serverTimestamp(),
+      });
+      const label =
+        APP_LOCK_TIMEOUT_OPTIONS.find((opt) => opt.value === nextTimeout)
+          ?.label ?? 'Off';
+      setAppLockSuccess(
+        nextTimeout === 0
+          ? 'Idle Auto-Lock set to Off (manual Lock Screen remains active).'
+          : `Idle Auto-Lock timer updated to ${label}.`
+      );
+      onNotify(
+        nextTimeout === 0
+          ? 'Screen Lock Auto-Lock set to Off.'
+          : `Screen Lock Auto-Lock set to ${label}.`
+      );
+    } catch (error) {
+      if (isPermissionError(error)) {
+        try {
+          handleFirestoreError(error, OperationType.UPDATE, userDocPath);
+        } catch (wrapped) {
+          onFatalError(wrapped as Error);
+          return;
+        }
+      }
+      setAppLockTimeoutInput(savedAppLockTimeout);
+      setAppLockError('Could not update Idle Auto-Lock timer. Please try again.');
+    } finally {
+      setSavingAppLockTimeout(false);
+    }
+  };
+
+  const handleSaveAppLockPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isBusy) return;
+    setAppLockError(null);
+    setAppLockSuccess(null);
+
+    const cleanPin = appLockPinInput.trim();
+    if (!/^\d{4}$/.test(cleanPin)) {
+      setAppLockError('Enter a valid 4-digit numeric Screen Lock PIN (0000–9999).');
+      return;
+    }
+    if (cleanPin !== appLockPinConfirm.trim()) {
+      setAppLockError('Screen Lock PINs do not match. Please confirm.');
+      return;
+    }
+
+    setSavingAppLock(true);
+    const userDocPath = `users/${firebaseUser.uid}`;
+    const userRef = doc(db, 'users', firebaseUser.uid);
+    let isUpdateOp = true;
+
+    try {
+      const hashed = await hashAppLockPin(firebaseUser.uid, cleanPin);
+      const userSnap = await getDoc(userRef);
+      isUpdateOp = userSnap.exists();
+
+      if (isUpdateOp) {
+        await updateDoc(userRef, {
+          appLockPinHash: hashed,
+          appLockTimeoutMinutes: appLockTimeoutInput,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(userRef, {
+          uid: firebaseUser.uid,
+          dakboxEmail: emailAddress,
+          displayName: (effectiveDisplayName || emailAddress)
+            .trim()
+            .slice(0, DISPLAY_NAME_MAX_LENGTH),
+          appLockPinHash: hashed,
+          appLockTimeoutMinutes: appLockTimeoutInput,
+          createdAt: serverTimestamp(),
+        });
+      }
+
+      setAppLockPinInput('');
+      setAppLockPinConfirm('');
+      setAppLockFormOpen(false);
+      setAppLockSuccess(
+        hasAppLockPin
+          ? 'Screen Lock PIN updated successfully.'
+          : 'App Screen Lock PIN enabled.'
+      );
+      onNotify(
+        hasAppLockPin
+          ? 'Screen Lock PIN updated successfully.'
+          : 'App Screen Lock 🔒 enabled.'
+      );
+    } catch (error) {
+      if (isPermissionError(error)) {
+        try {
+          handleFirestoreError(
+            error,
+            isUpdateOp ? OperationType.UPDATE : OperationType.CREATE,
+            userDocPath
+          );
+        } catch (wrapped) {
+          onFatalError(wrapped as Error);
+          return;
+        }
+      }
+      setAppLockError('Could not save your Screen Lock PIN. Please try again.');
+    } finally {
+      setSavingAppLock(false);
+    }
+  };
+
+  const handleDisableAppLock = async () => {
+    if (isBusy || !hasAppLockPin) return;
+    setAppLockError(null);
+    setAppLockSuccess(null);
+    setDisablingAppLock(true);
+    const userDocPath = `users/${firebaseUser.uid}`;
+    const userRef = doc(db, 'users', firebaseUser.uid);
+
+    try {
+      await updateDoc(userRef, {
+        appLockPinHash: null,
+        appLockTimeoutMinutes: 0,
+        updatedAt: serverTimestamp(),
+      });
+      setAppLockPinInput('');
+      setAppLockPinConfirm('');
+      setAppLockTimeoutInput(0);
+      setAppLockFormOpen(false);
+      setAppLockSuccess('App Screen Lock disabled.');
+      onNotify('App Screen Lock disabled.');
+    } catch (error) {
+      if (isPermissionError(error)) {
+        try {
+          handleFirestoreError(error, OperationType.UPDATE, userDocPath);
+        } catch (wrapped) {
+          onFatalError(wrapped as Error);
+          return;
+        }
+      }
+      setAppLockError('Could not disable App Screen Lock. Please try again.');
+    } finally {
+      setDisablingAppLock(false);
     }
   };
 
@@ -2035,6 +2233,232 @@ export function AccountSecurityModal({
                     )}
                   </div>
                 )}
+              </section>
+
+              <div className="border-t border-slate-200/80 dark:border-slate-800" />
+
+              {/* App Screen Lock Section */}
+              <section className="space-y-3">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                        App Screen Lock 🔒
+                      </h3>
+                      {hasAppLockPin ? (
+                        <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 dark:border-emerald-800/80 bg-emerald-50 dark:bg-emerald-950/60 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                          <CheckCircle2 className="h-3 w-3" />
+                          <span>Enabled</span>
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center rounded-md border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                          Off
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                      Lock your DakBox mailbox behind a 4-digit PIN (hashed with SHA-256) automatically after idle time or anytime from the header.
+                    </p>
+                  </div>
+                </div>
+
+                {appLockError && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2 rounded-xl border border-red-200 dark:border-red-800/80 bg-red-50 dark:bg-red-950/50 px-3.5 py-2.5 text-xs text-red-800 dark:text-red-200"
+                  >
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
+                    <span>{appLockError}</span>
+                  </div>
+                )}
+
+                {appLockSuccess && (
+                  <div
+                    role="status"
+                    className="flex items-start gap-2 rounded-xl border border-emerald-200 dark:border-emerald-800/80 bg-emerald-50 dark:bg-emerald-950/50 px-3.5 py-2.5 text-xs text-emerald-800 dark:text-emerald-200"
+                  >
+                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    <span>{appLockSuccess}</span>
+                  </div>
+                )}
+
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-4 space-y-4">
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                        Idle Auto-Lock Timer
+                      </span>
+                      <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                        {hasAppLockPin
+                          ? `Current: ${savedAppLockTimeoutLabel}`
+                          : 'Active once PIN is set'}
+                      </span>
+                    </div>
+
+                    <div
+                      role="radiogroup"
+                      aria-label="Idle Auto-Lock Timer"
+                      className="grid grid-cols-2 sm:grid-cols-4 gap-2"
+                    >
+                      {APP_LOCK_TIMEOUT_OPTIONS.map((option) => {
+                        const selected = appLockTimeoutInput === option.value;
+                        return (
+                          <button
+                            key={option.value}
+                            type="button"
+                            role="radio"
+                            aria-checked={selected}
+                            disabled={isBusy}
+                            onClick={() =>
+                              void handleSelectAppLockTimeout(option.value)
+                            }
+                            className={`min-h-[38px] rounded-xl border px-3 py-1.5 text-xs font-semibold transition-all disabled:opacity-60 ${
+                              selected
+                                ? 'border-blue-600 bg-blue-600 text-white shadow-xs'
+                                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                            }`}
+                          >
+                            {option.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/80 dark:border-slate-800 pt-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => {
+                          setAppLockFormOpen((prev) => !prev);
+                          setAppLockError(null);
+                          setAppLockSuccess(null);
+                        }}
+                        className="min-h-[38px] inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 shadow-2xs transition-colors hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60"
+                      >
+                        <Lock className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                        <span>
+                          {appLockFormOpen
+                            ? 'Hide PIN Form'
+                            : hasAppLockPin
+                              ? 'Change 4-Digit PIN'
+                              : 'Set 4-Digit Screen Lock PIN'}
+                        </span>
+                      </button>
+
+                      {hasAppLockPin && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleDisableAppLock()}
+                          className="min-h-[38px] inline-flex items-center gap-1.5 rounded-xl border border-red-200 dark:border-red-800/80 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs font-semibold text-red-700 dark:text-red-300 shadow-2xs transition-colors hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-60"
+                        >
+                          {disablingAppLock ? (
+                            <>
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              <span>Disabling...</span>
+                            </>
+                          ) : (
+                            <span>Disable Screen Lock</span>
+                          )}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {(appLockFormOpen || !hasAppLockPin) && (
+                    <form
+                      onSubmit={handleSaveAppLockPin}
+                      className="space-y-3 border-t border-slate-200/80 dark:border-slate-800 pt-3"
+                      noValidate
+                    >
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label
+                            htmlFor="security-app-lock-pin"
+                            className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                          >
+                            {hasAppLockPin
+                              ? 'New 4-Digit Screen Lock PIN'
+                              : '4-Digit Screen Lock PIN'}
+                          </label>
+                          <input
+                            id="security-app-lock-pin"
+                            type="password"
+                            inputMode="numeric"
+                            maxLength={4}
+                            disabled={savingAppLock}
+                            value={appLockPinInput}
+                            onChange={(e) => {
+                              setAppLockPinInput(
+                                e.target.value.replace(/\D/g, '').slice(0, 4)
+                              );
+                              if (appLockError) setAppLockError(null);
+                              if (appLockSuccess) setAppLockSuccess(null);
+                            }}
+                            placeholder="••••"
+                            className="mt-1.5 block w-full min-h-[42px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2 text-center font-mono text-base tracking-[0.5em] text-slate-900 dark:text-slate-100 placeholder:tracking-normal focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                          />
+                        </div>
+
+                        <div>
+                          <label
+                            htmlFor="security-app-lock-pin-confirm"
+                            className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                          >
+                            Confirm 4-Digit PIN
+                          </label>
+                          <input
+                            id="security-app-lock-pin-confirm"
+                            type="password"
+                            inputMode="numeric"
+                            maxLength={4}
+                            disabled={savingAppLock}
+                            value={appLockPinConfirm}
+                            onChange={(e) => {
+                              setAppLockPinConfirm(
+                                e.target.value.replace(/\D/g, '').slice(0, 4)
+                              );
+                              if (appLockError) setAppLockError(null);
+                              if (appLockSuccess) setAppLockSuccess(null);
+                            }}
+                            placeholder="••••"
+                            className="mt-1.5 block w-full min-h-[42px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2 text-center font-mono text-base tracking-[0.5em] text-slate-900 dark:text-slate-100 placeholder:tracking-normal focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex justify-end">
+                        <button
+                          type="submit"
+                          disabled={
+                            savingAppLock ||
+                            appLockPinInput.length !== 4 ||
+                            appLockPinConfirm.length !== 4
+                          }
+                          className="min-h-[40px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
+                        >
+                          {savingAppLock ? (
+                            <>
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              <span>Saving PIN...</span>
+                            </>
+                          ) : (
+                            <>
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              <span>
+                                {hasAppLockPin
+                                  ? 'Update Screen Lock PIN'
+                                  : 'Enable Screen Lock'}
+                              </span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
               </section>
 
               <div className="border-t border-slate-200/80 dark:border-slate-800" />

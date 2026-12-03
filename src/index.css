@@ -113,3 +113,27 @@
     animation: none;
   }
 }
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 14mm;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .dakbox-no-print {
+    display: none !important;
+  }
+
+  .dakbox-print-only {
+    display: block !important;
+  }
+}
+
